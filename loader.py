@@ -25,6 +25,11 @@ import pyarrow as pa
 BATCH = 1 << 13
 BLOCK = 1 << 20          # CSV read block
 SNIFF = 1 << 18          # ... but only this much to work out the columns
+# BLOCK is also what the cache build uses.  Bigger bites sound better -- fewer
+# trips through Python -- but measured on a 151 MB tick CSV, 4/8/16 MB blocks
+# ran 130/124/115 MB/s against 153 at 1 MB (median of 7): a batch's float64
+# columns stop fitting in cache and every vectorised pass over them re-reads
+# from memory.  Left at 1 MB deliberately.
 
 _NON_ALNUM = re.compile(r"[^a-z0-9]")
 
@@ -131,12 +136,172 @@ def _pd():
     return pd
 
 
+# asi8 is in whatever resolution pandas parsed, and that is not always ns:
+# pandas 3.0 hands back datetime64[us] for "2024.03.04" where 2.x gave ns, so a
+# hardcoded /1e9 put every string-dated file in 1970 -- silently, because the
+# monotonic clamp in build_cache then flattened the resulting disorder instead
+# of raising.  Divide by the unit the index actually carries.
+_UNIT_PER_S = {"s": 1.0, "ms": 1e3, "us": 1e6, "ns": 1e9}
+
+
 def _parse_dt(values, fmt=None):
     pd = _pd()
     idx = pd.DatetimeIndex(pd.to_datetime(values, errors="coerce", utc=True, format=fmt))
     out = idx.asi8.astype("float64")
     out[idx.isna()] = np.nan
-    return out / 1e9
+    return out / _UNIT_PER_S.get(getattr(idx, "unit", "ns"), 1e9)
+
+
+# ------------------------------------------------------------- fast timestamps
+# pandas parses object time strings one at a time: to_timedelta on a 3 M-tick
+# <TIME> column issued 3.0 M re.search calls and took 6.4 s of an 8.4 s
+# conversion -- 76% of it.  A broker clock column is fixed-width ASCII, so the
+# digits can be read straight out of Arrow's values buffer with integer maths
+# and nothing per row.  Dates in the same column family get the same treatment
+# below.  Anything not uniform ASCII of a shape these recognise returns None
+# and falls back to pandas unchanged, so odd vendors still load.
+
+def _ascii_block(arr):
+    """-> (n, width) uint8 view of a string column whose values are all one
+    width, else None.  Zero-copy: this is Arrow's own values buffer."""
+    if isinstance(arr, pa.ChunkedArray):
+        if arr.num_chunks != 1:
+            return None
+        arr = arr.chunk(0)
+    if not (pa.types.is_string(arr.type) or pa.types.is_large_string(arr.type)):
+        return None
+    n = len(arr)
+    if n == 0 or arr.null_count:
+        return None
+    wide = pa.types.is_large_string(arr.type)
+    idt = np.int64 if wide else np.int32
+    _, obuf, vbuf = arr.buffers()[:3]
+    if obuf is None or vbuf is None:
+        return None
+    offs = np.frombuffer(obuf, dtype=idt, count=n + 1,
+                         offset=arr.offset * (8 if wide else 4))
+    w = int(offs[1]) - int(offs[0])
+    if w <= 0 or not np.array_equal(offs - offs[0],
+                                    np.arange(n + 1, dtype=idt) * w):
+        return None
+    raw = np.frombuffer(vbuf, dtype=np.uint8, count=w * n, offset=int(offs[0]))
+    return raw.reshape(n, w)
+
+
+def _digits(m, a, b):
+    """Columns [a, b) of an ASCII block as int64, or None if any byte is not 0-9."""
+    out = np.zeros(m.shape[0], dtype="int64")
+    for c in range(a, b):
+        d = m[:, c].astype("int64")
+        d -= 48
+        if int(d.min()) < 0 or int(d.max()) > 9:
+            return None
+        out *= 10
+        out += d
+    return out
+
+
+def _day_seconds_ascii(arr):
+    """HH:MM[:SS[.frac]] -> float64 seconds of day, vectorised; None if not that shape."""
+    m = _ascii_block(arr)
+    return None if m is None else _day_seconds_block(m)
+
+
+def _day_seconds_block(m):
+    """As above, on an already-extracted ASCII block (so a date-time column can
+    hand over everything after its separator)."""
+    n, w = m.shape
+    if w < 4:
+        return None
+    first = m[0]
+    colons = np.flatnonzero(first == 58)              # ':'
+    if colons.size not in (1, 2) or not bool(np.all(m[:, colons] == 58)):
+        return None
+    h_end = int(colons[0])
+    if h_end not in (1, 2):
+        return None
+    hh = _digits(m, 0, h_end)
+    mm = None if hh is None else _digits(m, h_end + 1, h_end + 3)
+    if mm is None:
+        return None
+    total = hh * 3600 + mm * 60
+    if colons.size == 1:
+        return total.astype("float64") if w == h_end + 3 else None
+    s_at = int(colons[1]) + 1
+    if s_at != h_end + 4:
+        return None
+    ss = _digits(m, s_at, s_at + 2)
+    if ss is None:
+        return None
+    total = total + ss
+    tail = w - (s_at + 2)
+    if tail == 0:
+        return total.astype("float64")
+    sep = int(first[s_at + 2])
+    if sep not in (46, 44) or not bool(np.all(m[:, s_at + 2] == sep)):   # '.' ','
+        return None
+    frac = _digits(m, s_at + 3, w)
+    if frac is None:
+        return None
+    return total.astype("float64") + frac / (10.0 ** (w - (s_at + 3)))
+
+
+_DATE_SEPS = (45, 46, 47)      # - . /
+
+
+def _ymd_to_days(y, mo, d):
+    """Civil date -> days since 1970-01-01, vectorised (Hinnant's days_from_civil).
+    Exact integer arithmetic, so no 1970 surprises from float rounding."""
+    y = y.astype("int64") - (mo <= 2)
+    era = np.where(y >= 0, y, y - 399) // 400
+    yoe = y - era * 400
+    mp = np.where(mo > 2, mo - 3, mo + 9)
+    doy = (153 * mp + 2) // 5 + d - 1
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    return era * 146097 + doe - 719468
+
+
+def _epoch_seconds_ascii(arr):
+    """YYYY[sep]MM[sep]DD[(space|T)HH:MM[:SS[.frac]]] -> epoch seconds, vectorised.
+
+    Year-first only: DD/MM/YYYY and MM/DD/YYYY cannot be told apart without a
+    locale, so those still go to pandas.  Anything with a zone suffix is
+    rejected too -- pandas owns offsets.
+    """
+    m = _ascii_block(arr)
+    if m is None:
+        return None
+    n, w = m.shape
+    first = m[0]
+    if w < 8:
+        return None
+    y = _digits(m, 0, 4)
+    if y is None:
+        return None
+    if int(first[4]) in _DATE_SEPS:
+        sep = int(first[4])
+        if (w < 10 or int(first[7]) != sep
+                or not bool(np.all(m[:, 4] == sep)) or not bool(np.all(m[:, 7] == sep))):
+            return None
+        mo, dy, end = _digits(m, 5, 7), _digits(m, 8, 10), 10
+    else:
+        mo, dy, end = _digits(m, 4, 6), _digits(m, 6, 8), 8
+    if mo is None or dy is None:
+        return None
+    # a year bound as well as a month/day one: without it a quoted 8-digit epoch
+    # column ("10000101") reads as a year-1000 date instead of 1970-04-26
+    if (int(y.min()) < 1800 or int(y.max()) > 2200
+            or int(mo.min()) < 1 or int(mo.max()) > 12
+            or int(dy.min()) < 1 or int(dy.max()) > 31):
+        return None
+    secs = _ymd_to_days(y, mo, dy).astype("float64") * 86400.0
+    if end == w:
+        return secs
+    lead = int(first[end])
+    if lead not in (32, 84, 116) or not bool(np.all(m[:, end] == lead)):   # ' ' 'T' 't'
+        return None
+    tail = _day_seconds_block(m[:, end + 1:])
+    return None if tail is None else secs + tail
 
 
 def to_seconds(arr, mode):
@@ -153,6 +318,9 @@ def to_seconds(arr, mode):
         out = _parse_dt(s, "%Y%m%d" if mode == "yyyymmdd" else "%Y%m%d%H%M%S")
         out[~np.isfinite(x)] = np.nan
         return out
+    fast = _epoch_seconds_ascii(arr)
+    if fast is not None:
+        return fast
     return _parse_dt(np.asarray(arr.to_pandas(), dtype=object))
 
 
@@ -168,6 +336,9 @@ def to_day_seconds(arr, mode):
         x = np.asarray(arr.to_numpy(zero_copy_only=False), dtype="float64")
         v = np.where(np.isfinite(x), x, 0).astype("int64")
         return (v // 10000 * 3600 + v // 100 % 100 * 60 + v % 100).astype("float64")
+    fast = _day_seconds_ascii(arr)
+    if fast is not None:
+        return fast
     pd = _pd()
     td = pd.to_timedelta(pd.Series(np.asarray(arr.to_pandas(), dtype=object)), errors="coerce")
     return td.dt.total_seconds().to_numpy(dtype="float64")
@@ -298,10 +469,10 @@ class Source:
     def __repr__(self):
         return f"<Source {self.name} {self.kind} cols={sorted(self.cols)}>"
 
-    def batches(self):
+    def batches(self, batch_size=BATCH, block=BLOCK):
         self.rows = 0
-        for b in open_batches(self.path, self.used, BATCH, self.headerless,
-                              numeric=tuple(self.cols.values())):
+        for b in open_batches(self.path, self.used, batch_size, self.headerless,
+                              block=block, numeric=tuple(self.cols.values())):
             d = self._convert(b)
             if d["ts"].size:
                 yield d
@@ -321,8 +492,12 @@ class Source:
         keep = np.isfinite(ts)
         if not keep.all():
             out = {k: v[keep] for k, v in out.items()}
-        order = np.argsort(out["ts"], kind="stable")
-        if not (np.diff(order) == 1).all():
+        # argsort allocates 8 bytes a row and costs O(n log n); market data
+        # arrives in order, so check first -- one pass, one byte a row, and
+        # nothing allocated on the path that actually runs.
+        t = out["ts"]
+        if t.size > 1 and not bool(np.all(t[1:] >= t[:-1])):
+            order = np.argsort(t, kind="stable")
             out = {k: v[order] for k, v in out.items()}
         return out
 
@@ -331,10 +506,10 @@ class Source:
 # Every format above is read once into plain float64 columns on disk, then
 # memory-mapped.  Replay becomes array slicing: no per-market prefetch buffer,
 # no re-parsing on Restart, and the OS pages what is actually looked at.
-# ponytail: the cache costs about as much disk as the data is wide in float64;
+# Note: the cache costs about as much disk as the data is wide in float64;
 # key on (path, size, mtime) so an edited file rebuilds itself.
 
-CACHE_V = 5
+CACHE_V = 6          # 6: _parse_dt unit fix; 5 and earlier mis-dated string timestamps
 CACHE_DIR = os.environ.get("MARKET_REPLAY_CACHE") or os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "MarketReplay", "cache")
 DERIVED = ("price",)     # ffilled price: stored only for ticks, else it IS close
