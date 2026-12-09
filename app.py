@@ -24,6 +24,8 @@ from PySide6 import QtCore, QtGui, QtOpenGL, QtWidgets
 
 from engine import BAR_KEYS, BASE_RATE, Clock, Feed
 
+__version__ = "0.1.0"
+
 FPS = int(os.environ.get("MARKET_REPLAY_FPS", "144"))   # frames and clock steps/s
 WATCH_HZ = int(os.environ.get("MARKET_REPLAY_WATCH_HZ", "5"))  # readable, not smooth
 AUTO_CHART = 8    # open this many files as charts; past that, watch list only
@@ -891,7 +893,7 @@ class WatchModel(QtCore.QAbstractTableModel):
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, paths=()):
         super().__init__()
-        self.setWindowTitle("Market Replay")
+        self.setWindowTitle(f"Market Replay {__version__}")
         self.resize(1480, 900)
         self.clock = Clock(fps=FPS)
         self.windows: list[MarketWindow] = []
@@ -1024,7 +1026,12 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(self.mode)
         tb.addSeparator()
         self.gpu = QtWidgets.QCheckBox("GPU")
-        self.gpu.setChecked(GPU)
+        # --gpu sets the pyqtgraph option at import time, when there is no
+        # QApplication yet and so nothing to ask about GL.  This is the first
+        # moment gl_usable() can answer, so honour it here instead.
+        self.gpu.setChecked(GPU and gl_usable())
+        if GPU and not self.gpu.isChecked():
+            pg.setConfigOptions(useOpenGL=False)
         self.gpu.setToolTip("Draw the charts through OpenGL instead of the CPU raster engine."
                             + chr(10) + "The status bar names the GPU you actually get.")
         self.gpu.toggled.connect(self._set_gpu)
@@ -1043,6 +1050,18 @@ class MainWindow(QtWidgets.QMainWindow):
             "Ctrl+W", "Show / hide the market watch list")
 
     def _set_gpu(self, on):
+        # pyqtgraph's GL curve path asks the widget for its context and does
+        # not check that it got one, so with no usable GL it raises inside
+        # paint for every curve of every chart, every frame.  pyqtgraph only
+        # logs that, so nothing crashes -- the charts just come up empty and
+        # the log fills.  Ask first, the same way make_wall does.
+        if on and not gl_usable():
+            self.gpu.blockSignals(True)          # or this setChecked re-enters
+            self.gpu.setChecked(False)
+            self.gpu.blockSignals(False)
+            self.statusBar().showMessage(
+                "no usable OpenGL on this machine; charts stay on the CPU raster engine", 6000)
+            return
         pg.setConfigOptions(useOpenGL=on)        # applies to markets opened later
         for w in self.windows:
             w.chart.useOpenGL(on)
