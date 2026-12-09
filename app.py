@@ -747,13 +747,48 @@ class GLWall(WallMixin, QtOpenGL.QOpenGLWindow):
             self._labels(QtGui.QPainter(self), label)
 
 
+def gl_usable():
+    """True if an OpenGL 3.3 core context can really be created and made current.
+
+    GLWall already degrades to its raster path when initializeGL fails, and
+    make_wall already catches a constructor that raises.  Neither helps when
+    the platform has no GL at all: QOpenGLWindow then dies inside Qt at its
+    first paint, and a segfault is not an exception, so no try/except above it
+    can catch it.  The window went away on the first press of Wall.
+
+    So ask before building one.  Measured in a container with no EGL: this
+    returns False, the QPainter wall is used, and the whole UI self-check
+    passes where the process used to die.
+    """
+    try:
+        fmt = QtGui.QSurfaceFormat()
+        fmt.setVersion(3, 3)
+        fmt.setProfile(QtGui.QSurfaceFormat.CoreProfile)
+        surface = QtGui.QOffscreenSurface()
+        surface.setFormat(fmt)
+        surface.create()
+        if not surface.isValid():
+            return False
+        ctx = QtGui.QOpenGLContext()
+        ctx.setFormat(fmt)
+        if not ctx.create():
+            return False
+        if not ctx.makeCurrent(surface):
+            return False
+        ctx.doneCurrent()
+        return True
+    except Exception:
+        return False
+
+
 def make_wall(feeds):
     """-> (renderer, widget to put in the layout).
 
     The GPU wall is a QOpenGLWindow, so it needs a container widget; the
-    QPainter wall is its own widget.  --cpu-wall forces the second.
+    QPainter wall is its own widget.  --cpu-wall forces the second, and so
+    does a platform where gl_usable() says a context cannot be had.
     """
-    if "--cpu-wall" not in sys.argv:
+    if "--cpu-wall" not in sys.argv and gl_usable():
         try:
             gl = GLWall(feeds)
             host = QtWidgets.QWidget.createWindowContainer(gl)
