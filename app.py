@@ -1067,7 +1067,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 except Exception as exc:
                     self._failed.append(f"{os.path.basename(path)}: {exc}")
                     continue
-                # ponytail: in synced mode a late file is scanned to the clock here,
+                # TODO: in synced mode a late file is scanned to the clock here,
                 # on this thread; move the scan into the worker if it ever stalls.
                 self.clock.add(feed)
                 feeds.append(feed)
