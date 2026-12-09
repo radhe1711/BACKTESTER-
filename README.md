@@ -119,7 +119,7 @@ files, 408 million rows, 19.1 GB**, every market replaying at once on a laptop
 
 | | |
 |---|---|
-| first import (builds the cache) | 78 s, ~500 MB/s across 16 workers |
+| first import (builds the cache) | 78 s, ~500 MB/s across 16 workers (measured before the timestamp parsing fix; see **Timestamp parsing** below) |
 | open after that | **1.1 s**, 141 MB resident |
 | Restart all 499 | **41 ms** |
 
@@ -166,9 +166,29 @@ milliseconds.
 |---|---|
 | where | `%LOCALAPPDATA%\MarketReplay\cache`, or `$MARKET_REPLAY_CACHE` |
 | cost | about the source size (0.96x on the NIFTY 500 archive: 18.3 GB for 19.1 GB of CSV) |
-| speed | ~500 MB/s to build on 16 workers, ~2 ms a file to reopen |
+| speed | ~2 ms a file to reopen; build rate depends on the timestamp column, see below |
 | staleness | keyed on path, size and mtime; edit a file and it rebuilds |
 | reclaiming | delete the folder, it rebuilds on demand |
+
+**Timestamp parsing.** A string date or clock column is read with integer
+arithmetic straight off Arrow's buffer, not with pandas. pandas parses object
+time strings one at a time: a 3 M-tick `<TIME>` column cost 3.0 M `re.search`
+calls and 76% of the whole conversion. Measured on a 151 MB 3 M-tick MT5 CSV,
+one core, median of 7 cold builds:
+
+| input | before | after |
+|---|---|---|
+| `<DATE>`+`<TIME>` strings (MT5, NSE, Dukascopy) | 28 MB/s | **161 MB/s** |
+| the same, 4 files on 4 worker threads | 26 MB/s | **239 MB/s** |
+| epoch integers, Arrow timestamps, Parquet | unchanged | unchanged |
+
+The parallel row matters more than the single-file one: pandas held the GIL, so
+the thread pool in `load()` gave no gain at all (26 MB/s on four workers against
+28 on one). The vectorised path releases it, so the pool now scales.
+
+Formats that cannot be read this way fall back to pandas, so nothing stops
+loading. Year-first dates only: `DD/MM/YYYY` and `MM/DD/YYYY` need a locale to
+tell apart, and a zone suffix needs pandas, so both still take the old path.
 
 Charts repaint round-robin and only while on screen; a chart scrolled out of
 view or behind another window costs nothing. Candles are binned to one per
