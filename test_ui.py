@@ -68,9 +68,20 @@ for _ in range(40):
     w.playing = True; w._frame(); qa.processEvents()
 assert w.clock.events > 0, "replay dead after restart"
 
-# gpu toggle still swaps the viewport
+# gpu toggle swaps the viewport -- but only where OpenGL actually works.  With
+# no usable GL the box refuses and the charts stay on the raster engine, which
+# is the whole point of the guard in _set_gpu: pyqtgraph would otherwise raise
+# inside paint for every curve and draw nothing.
 w.gpu.setChecked(True); qa.processEvents()
-assert w.windows[0].chart.viewport().__class__.__name__ == "GraphicsViewGLWidget"
+vp = w.windows[0].chart.viewport().__class__.__name__
+if A.gl_usable():
+    assert vp == "GraphicsViewGLWidget", vp
+    assert w.gpu.isChecked(), "GPU box unticked itself where OpenGL works"
+    print("  gpu toggle swapped the viewport to", vp)
+else:
+    assert vp != "GraphicsViewGLWidget", vp
+    assert not w.gpu.isChecked(), "GPU box stayed ticked with no usable OpenGL"
+    print("  no usable OpenGL: gpu toggle refused, charts stayed on", vp)
 w.gpu.setChecked(False); qa.processEvents()
 
 # Play must run the markets, not ask for files, when no chart is open
