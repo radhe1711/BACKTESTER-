@@ -14,10 +14,11 @@ on:
     inputs:
       tag:
         description: >-
-          Attach the installer to this existing release tag, e.g. v0.1.0.
-          Leave it empty to only build and keep the files on the run.
+          Release to attach the installer to. Leave it as "latest" to use the
+          newest release, give an exact tag such as v0.1.0, or put "none" to
+          only build and keep the files on the run.
         required: false
-        default: ''
+        default: 'latest'
   # Also build on a pull request that changes how the installer is built, so a
   # fault is found here and not on a release page with no .exe attached to it.
   # Only these paths, because a Windows build takes about 20 minutes.
@@ -68,10 +69,20 @@ jobs:
         id: ver
         shell: pwsh
         run: |
+          $env:GH_TOKEN = '${{ github.token }}'
           $tag = ''
           if ($env:GITHUB_EVENT_NAME -eq 'release') {
             $tag = '${{ github.event.release.tag_name }}'
-          } elseif ('${{ inputs.tag }}') {
+          } elseif ('${{ inputs.tag }}' -eq 'latest') {
+            # Typing a tag by hand went wrong twice -- v.0.1.0 for v0.1.0 --
+            # and each mistake cost a whole build. Ask the server instead.
+            $tag = (gh release view --repo '${{ github.repository }}' --json tagName -q .tagName)
+            if ($LASTEXITCODE -ne 0 -or -not $tag) {
+              Write-Error 'there is no release to attach to'
+              exit 1
+            }
+            Write-Host "latest release is $tag"
+          } elseif ('${{ inputs.tag }}' -and '${{ inputs.tag }}' -ne 'none') {
             $tag = '${{ inputs.tag }}'
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -81,7 +92,6 @@ jobs:
             # minutes and then stop on "release not found" at the last step,
             # with a MarketReplay-Setup-.0.1.0.exe to show for it.  Fail here
             # instead, and say which tags do exist.
-            $env:GH_TOKEN = '${{ github.token }}'
             gh release view $tag --repo '${{ github.repository }}' *> $null
             if ($LASTEXITCODE -ne 0) {
               Write-Host "::error::no release is tagged $tag"
