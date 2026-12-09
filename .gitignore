@@ -87,3 +87,9 @@ desktop.ini
 sample_data/
 # shortcuts install.ps1 creates
 *.lnk
+
+# PyInstaller / installer build output
+build/
+dist/
+installer_out/
+*.manifest

@@ -1,0 +1,4 @@
+[codespell]
+# "datas" is PyInstaller API, not a misspelling of "data"
+ignore-words-list = datas
+skip = ./.git,./build,./dist,./installer_out,*.ico,*.png,./sample_data
