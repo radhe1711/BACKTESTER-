@@ -37,7 +37,17 @@ jobs:
     timeout-minutes: 45
 
     steps:
+      # Check out by ref NAME, not by commit id.  This repository stores its
+      # objects as SHA-256, and on a pull_request event the default checkout
+      # fetches the computed merge commit by raw id:
+      #   fatal: couldn't find remote ref 3438dfab...09b3
+      # The server will not serve that id, so the job died before step 3.
+      # A branch or tag name is fetched by name and works.  It also means the
+      # build tests the branch itself rather than a merge preview, which is
+      # what we want here: the question is whether the installer builds.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref || github.ref }}
 
       - uses: actions/setup-python@v5
         with:
