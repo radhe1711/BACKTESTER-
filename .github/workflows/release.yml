@@ -11,6 +11,15 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+  # Also build on a pull request that changes how the installer is built, so a
+  # fault is found here and not on a release page with no .exe attached to it.
+  # Only these paths, because a Windows build takes about 20 minutes.
+  pull_request:
+    paths:
+      - 'MarketReplay.spec'
+      - 'installer/**'
+      - '.github/workflows/release.yml'
+      - 'requirements.txt'
 
 permissions:
   contents: write          # needed to attach the installer to the release
