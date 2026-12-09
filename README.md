@@ -1,2 +1,252 @@
-# BACKTESTER-
-IT CAN RUN SIMULATED MARKETS IF YOU HAVE A DATASET 
+# Market Replay
+
+Replays historical market data the way the market produced it: one window per
+market, all running at once, tick-by-tick or bar-by-bar, up to 100x speed.
+
+```powershell
+pip install -r requirements.txt
+python app.py
+```
+
+![499 NIFTY stocks replaying at once](wall_default.png)
+
+*499 NSE stocks, minute bars, replaying together at 100x -- the Wall, which
+is what you land on when you open more files than fit as charts.*
+
+`Open Data...` (Ctrl+O) at any time, including mid-replay. Pass files on the
+command line to open them at start: `python app.py data\EURUSD.csv data\NIFTY.parquet`
+
+## Install it as an app
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+Puts **Market Replay** on the Desktop and in the Start Menu, with its own icon
+and no console window. Nothing is copied -- the shortcuts point at `app.py`
+where it already lives, so editing the code changes the app. The installer
+asks Python which interpreter has PySide6 and targets that one; re-run it
+after moving the folder. `python icon.py` redraws `marketreplay.ico` from the
+palette in `app.py`.
+
+Run from a shell and the console stays, output and all: `app.py` only closes a
+console it owns (`detach_console`), which is the one a double-click opens.
+
+`python make_samples.py` writes four sample files in different formats to
+`sample_data\`; add `--big` for a 20-million-row, 700 MB Parquet file.
+
+## Look
+
+Claude's palette: warm neutrals, clay accent, no cold blues. Dark by default,
+`python app.py --light` for the same hues in daylight. Both are one dict each
+in `THEMES` at the top of `app.py` -- change a hex there and the whole app,
+candles and axes included, follows.
+
+Up candles are deep green, down candles terracotta; clay is reserved for the
+things you act on (Play, the speed fill, the last-price tag). Market name in a
+serif, every number in a monospace, so prices line up column-wise as they
+tick.
+
+## Controls
+
+| | |
+|---|---|
+| Space | play / pause |
+| S | one frame |
+| R | rewind every market |
+| Speed slider | 1x - 100x (10 to 100,000 events per second, squared) |
+| Clock | Independent or Synced (see below) |
+| Mouse wheel | zoom the number of visible bars while Follow is on |
+| Follow off | normal pan / zoom, chart stops auto-scrolling |
+| View | Quotes (bid/ask) or Candles, per window |
+| TF | bar size when building candles from ticks: 1s to 1d |
+| Market Watch | every loaded market with last price and day change; double-click to chart |
+| Wall (Ctrl+G) | every loaded market as one live sparkline; double-click a cell to chart it |
+| | it opens by itself past 8 files -- too many to chart, so you see them all |
+| Chart All | a chart window per market (fine to ~50, slow past that) |
+| Ctrl+W | show / hide the watch list |
+| Tile / Cascade | arrange the chart windows |
+| Close Charts / Clear | close the charts / drop every market |
+| GPU | draw the charts through OpenGL (off by default - see below) |
+
+## Data
+
+Any of CSV, TSV, Parquet, Feather/Arrow, JSON/JSONL, Excel, plain or `.gz` /
+`.zst` compressed. Columns are matched by name, so MT5 exports (`<DATE>`,
+`<TIME>`, `<BID>`, `<ASK>`), yfinance (`Date,Open,High,Low,Close,Volume`),
+Binance, NSE and most vendor layouts load as-is. Headerless CSV falls back to
+column order. Timestamps may be real datetimes, strings, epoch
+seconds/ms/us/ns, `YYYYMMDD`, `YYYYMMDDHHMMSS`, or a separate date + time pair.
+
+Bid and ask present -> tick feed: quotes view, and candles built on the fly at
+whatever timeframe you pick. Open/high/low/close present -> candles.
+
+**Which price a tick feed replays.** Bid and ask both present -> the mid,
+always. Otherwise the last/close column, otherwise whichever side there is.
+One rule per file, not per row: an MT5 forex export carries a <LAST> on a
+handful of ticks an hour, and following it whenever it appeared put the price
+a median 2.65 pips off the book (up to 59) until the next tick corrected it.
+The <LAST> column is still loaded and still in the cache.
+
+A column that is empty for the first megabyte of a CSV -- <LAST> and <VOLUME>
+in those same exports -- is read as float64 rather than typed from the first
+block, which is what the reader does on its own and what used to fail the load
+with "CSV conversion error to null" on the first real value in it.
+
+## Clock modes
+
+- **Independent** (default): every market advances on its own events. Use this
+  for files covering different dates or different bar sizes - they all replay
+  at a usable pace.
+- **Synced**: one simulated instant drives every market, so cross-market timing
+  is real. A market whose data starts later stays shut until the clock reaches
+  it, exactly as it would live. Switching restarts the replay.
+
+Speed is events per second, not a multiple of real time, so overnight and
+weekend gaps are skipped rather than waited out, and daily bars and raw ticks
+are both watchable through the same slider.
+
+## Scale
+
+Each file is read once into plain float64 columns on disk and then
+memory-mapped, so replaying is slicing an array. There is no per-market read
+buffer, Restart does not re-parse anything, and scroll-back reaches the first
+row of the file. A market nobody is watching costs a file handle.
+
+Measured on a real NIFTY 500 minute archive: **499 NSE CSVs plus four sample
+files, 408 million rows, 19.1 GB**, every market replaying at once on a laptop
+(i7, 24 GB, RTX 5050).
+
+| | |
+|---|---|
+| first import (builds the cache) | 78 s, ~500 MB/s across 16 workers |
+| open after that | **1.1 s**, 141 MB resident |
+| Restart all 499 | **41 ms** |
+
+**Frame rate.** The loop runs at 144 Hz (`MARKET_REPLAY_FPS` to change it) and
+what matters is how often the markets are actually redrawn, so every number
+below is measured repaints a second with a live timer, not loop iterations.
+499 NIFTY markets replaying at 100x in a 1600x900 window:
+
+| what is on screen | repaints/s |
+|---|---|
+| **Wall**, all 499 live | **143** |
+| 24 chart windows | **118** |
+| 8 chart windows | **104** |
+| 8 markets, 8 charts | **125** |
+
+**How many instruments hold 100 fps.** The wall, with the file list cycled to
+go past the 499 real ones:
+
+| instruments | GPU wall | QPainter wall |
+|---|---|---|
+| 499 | 143 | 148 |
+| 1000 | **154** | 101 |
+| 1500 | **136** | -- |
+| 2000 | **103** | -- |
+| 2500 | 77 | -- |
+
+**~2000 instruments at 100 fps**, four times the NIFTY 500. Past that the
+per-market gather loop and the vertex upload stop fitting in a 7 ms frame.
+The display is 165 Hz, which is the ceiling these numbers approach.
+
+Four things got it there, each measured before and after:
+
+| | was | now |
+|---|---|---|
+| wall repaint rate (it rode the watch list's tick) | 5/s | every frame |
+| frame timer | 30 Hz | 144 Hz |
+| one chart refresh (a QPainter call per candle, into a QPicture) | 2.32 ms | **0.20 ms** |
+| wall paint, 1000 markets (per-market python, then QPainter) | 11.4 ms | **1.9 ms** |
+
+**The cache.** First open of a file converts it; after that it is mapped in
+milliseconds.
+
+| | |
+|---|---|
+| where | `%LOCALAPPDATA%\MarketReplay\cache`, or `$MARKET_REPLAY_CACHE` |
+| cost | about the source size (0.96x on the NIFTY 500 archive: 18.3 GB for 19.1 GB of CSV) |
+| speed | ~500 MB/s to build on 16 workers, ~2 ms a file to reopen |
+| staleness | keyed on path, size and mtime; edit a file and it rebuilds |
+| reclaiming | delete the folder, it rebuilds on demand |
+
+Charts repaint round-robin and only while on screen; a chart scrolled out of
+view or behind another window costs nothing. Candles are binned to one per
+three pixels before drawing, so zooming out stops costing more.
+
+## GPU
+
+**The wall is drawn by the GPU.** It is a `QOpenGLWindow` holding one vertex
+buffer: the whole wall goes up as a single array of line segments and is drawn
+in three calls (markets up, markets down, the grid). Nothing else needs the card.
+
+Two measurements decided the design. First, the drawing itself: 23k segments
+cost QPainter **2.66 ms** and OpenGL **0.17 ms**. Second, and less obvious,
+how the GL surface is hosted:
+
+| 23k segments, same main window | repaints/s |
+|---|---|
+| `QOpenGLWidget` | 85 |
+| `QOpenGLWindow` in a window container | **466** |
+
+A `QOpenGLWidget` renders into an FBO that Qt then composites into the
+parent's backing store, and that composite costs more than everything else put
+together -- it was slower than the CPU wall it replaced. The window container
+presents directly. That is why the GPU wall is a window, not a widget.
+
+`python app.py --cpu-wall` forces the QPainter wall; it is also the automatic
+fallback when GL will not start, and it is within a few percent of the GPU up
+to about 700 instruments. The difference shows at scale: at 1000 instruments,
+154 repaints/s against 101.
+
+**Charts stay on the CPU.** The **GPU** toolbar box (or `python app.py --gpu`)
+swaps every chart's viewport for an OpenGL one and the status bar names the
+card you got, but it measures slower and is off by default:
+
+| charts | CPU raster | OpenGL |
+|---|---|---|
+| 8 | **3.3 ms** | 12.0 ms |
+| 24 | **5.4 ms** | 13.6 ms |
+
+Same composite problem, plus pyqtgraph issuing a draw call per item. Since a
+chart refresh is now 0.2 ms, there is nothing left for a card to win back.
+
+**Dual-GPU laptops.** OpenGL goes to whichever adapter Windows has assigned to
+`python.exe`, which is the integrated chip unless you say otherwise. To send it
+to the discrete card: Settings - System - Display - Graphics, add your
+`python.exe`, set High performance. Or:
+
+    reg add "HKCU\Software\Microsoft\DirectX\UserGpuPreferences" /v "<path to python.exe>" /t REG_SZ /d "GpuPreference=2;" /f
+
+That is a Windows setting, not an app setting: it applies to every Python
+program, and `reg delete` with the same `/v` undoes it. The wall holds 143
+repaints/s on the integrated chip either way.
+
+## Files
+
+| | |
+|---|---|
+| `loader.py` | format sniffing, column mapping, timestamp parsing, the column cache |
+| `engine.py` | memory-mapped feeds, cursors, tick->bar aggregation, the clock |
+| `app.py` | Qt UI: watch list, MDI charts, candles, quotes, toolbar |
+| `test_engine.py` | engine self-check: `python test_engine.py` |
+| `test_ui.py` | UI self-check: `python test_ui.py` |
+| `make_samples.py` | sample data generator |
+| `icon.py` | draws `marketreplay.ico` at every size Windows asks for |
+| env | `MARKET_REPLAY_FPS` (144), `MARKET_REPLAY_WATCH_HZ` (5), `MARKET_REPLAY_CACHE` |
+| `install.ps1` | Desktop + Start Menu shortcuts |
+
+## Known limits
+
+- The cache needs about as much disk as the data it is built from.
+- `Chg %` is against the previous day's close, so a file whose first day is its
+  only day shows the change from its own open.
+- Adding a file mid-replay in **Synced** mode scans it up to the current clock
+  on the UI thread, which can pause the window on a very large file.
+  Independent mode does not scan.
+- The watch list updates 5 times a second, not every frame: the wall and the
+  charts are what the frame rate is spent on. `MARKET_REPLAY_WATCH_HZ` raises
+  it, at about 12 fps per extra 5 Hz with 499 markets loaded.
+- Past ~2000 instruments the wall drops under 100 fps. The cost left is the
+  per-market python loop that gathers each market's closes; a shared ring
+  buffer written by the clock would remove it.
