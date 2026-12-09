@@ -3,6 +3,20 @@
 Replays historical market data the way the market produced it: one window per
 market, all running at once, tick-by-tick or bar-by-bar, up to 100x speed.
 
+## Download
+
+**[Get the installer from the latest release][latest]** -- `MarketReplay-Setup-*.exe`,
+Windows, 64-bit.
+
+Run it and the program is installed. It carries its own Python, so the machine
+needs no Python, no pip and no packages. It adds **Market Replay** to the Start
+Menu, and to the Desktop if you tick the box, with its own icon and no console
+window. Remove it from Settings > Apps like any other program.
+
+[latest]: https://github.com/radhe1711/BACKTESTER-/releases/latest
+
+Or run it from the source instead:
+
 ```powershell
 pip install -r requirements.txt
 python app.py
@@ -16,7 +30,10 @@ is what you land on when you open more files than fit as charts.*
 `Open Data...` (Ctrl+O) at any time, including mid-replay. Pass files on the
 command line to open them at start: `python app.py data\EURUSD.csv data\NIFTY.parquet`
 
-## Install it as an app
+## Make shortcuts for a source copy
+
+The installer above does this for you. Use `install.ps1` only when you run from
+the source and want the same shortcuts:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1
@@ -254,7 +271,10 @@ repaints/s on the integrated chip either way.
 | `make_samples.py` | sample data generator |
 | `icon.py` | draws `marketreplay.ico` at every size Windows asks for |
 | env | `MARKET_REPLAY_FPS` (144), `MARKET_REPLAY_WATCH_HZ` (5), `MARKET_REPLAY_CACHE` |
-| `install.ps1` | Desktop + Start Menu shortcuts |
+| `install.ps1` | Desktop + Start Menu shortcuts for a source copy |
+| `MarketReplay.spec` | PyInstaller build: one folder, no Python needed |
+| `installer/MarketReplay.iss` | Inno Setup script, makes `MarketReplay-Setup.exe` |
+| `.github/workflows/release.yml` | builds the installer and attaches it to a release |
 
 ## Known limits
 

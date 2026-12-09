@@ -1,0 +1,106 @@
+# Builds the Windows installer and attaches it to the release.
+#
+# Publish a release on GitHub and this runs by itself: the release page then
+# carries MarketReplay-Setup-<version>.exe, which installs the program on a
+# machine with no Python and no pip on it.  You can also start it by hand from
+# the Actions tab (Run workflow) to test a build without publishing anything.
+
+name: Windows installer
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write          # needed to attach the installer to the release
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Work out the version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'release') {
+            $v = '${{ github.event.release.tag_name }}' -replace '^v', ''
+          } else {
+            $v = (Select-String -Path app.py -Pattern '^__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          }
+          if (-not $v) { Write-Error 'could not work out a version'; exit 1 }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "building version $v"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build the program
+        run: pyinstaller --noconfirm MarketReplay.spec
+
+      - name: Check that the build starts
+        shell: pwsh
+        run: |
+          # A missing DLL or a wrongly excluded module only shows up at run
+          # time, so start the real exe and give it long enough to fail.
+          python make_samples.py
+          $exe = 'dist\MarketReplay\MarketReplay.exe'
+          if (-not (Test-Path $exe)) { Write-Error "no $exe"; exit 1 }
+          $args = (Get-ChildItem sample_data | ForEach-Object { $_.FullName })
+          $p = Start-Process -FilePath $exe -ArgumentList $args -PassThru
+          Start-Sleep -Seconds 30
+          if ($p.HasExited) {
+            Write-Error "the program stopped on its own, exit code $($p.ExitCode)"
+            exit 1
+          }
+          Stop-Process -Id $p.Id -Force
+          Write-Host 'the build starts and stays up with every sample format'
+
+      - name: Find Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) { Write-Error 'no ISCC.exe'; exit 1 }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & $env:ISCC "/DAppVersion=${{ steps.ver.outputs.version }}" installer\MarketReplay.iss
+          Get-ChildItem installer_out
+
+      - name: Also make a plain zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\MarketReplay\* `
+            -DestinationPath "installer_out\MarketReplay-${{ steps.ver.outputs.version }}-windows.zip"
+
+      - name: Keep the files on the run
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: installer_out/*
+          retention-days: 14
+
+      - name: Attach them to the release
+        if: github.event_name == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload '${{ github.event.release.tag_name }}' `
+            (Get-ChildItem installer_out | ForEach-Object { $_.FullName }) --clobber

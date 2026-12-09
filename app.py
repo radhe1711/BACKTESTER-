@@ -61,7 +61,18 @@ TIMEFRAMES = [("1s", 1), ("5s", 5), ("15s", 15), ("30s", 30), ("1m", 60), ("5m",
 FILE_FILTER = ("Market data (*.csv *.txt *.tsv *.parquet *.pq *.feather *.arrow *.json "
                "*.jsonl *.ndjson *.xlsx *.xls *.csv.gz *.gz);;All files (*)")
 
-ICON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "marketreplay.ico")
+def _res_dir():
+    """Where the program's own files live.
+
+    A PyInstaller build unpacks its bundled data to sys._MEIPASS and leaves
+    __file__ pointing at a module path inside the archive, so the two do not
+    agree and the plain __file__ lookup finds no icon.  Running from source
+    there is no _MEIPASS and both are this file's folder.
+    """
+    return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
+ICON = os.path.join(_res_dir(), "marketreplay.ico")
 GPU = "--gpu" in sys.argv   # start with the OpenGL viewport on; also a toolbar toggle
 pg.setConfigOptions(antialias=False, background=PLOT, foreground=DIM, useNumba=False,
                     useOpenGL=GPU)
@@ -1089,7 +1100,9 @@ class MainWindow(QtWidgets.QMainWindow):
     # -- data ----------------------------------------------------------------
     def pick_files(self):
         start = next((os.path.dirname(f.path) for f in reversed(self.wmodel.feeds)),
-                     os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data"))
+                     os.path.join(_res_dir(), "sample_data"))
+        if not os.path.isdir(start):      # an installed copy ships no sample_data
+            start = os.path.join(os.path.expanduser("~"), "Documents")
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
             self, "Open market data", start if os.path.isdir(start) else "", FILE_FILTER)
         if paths:
