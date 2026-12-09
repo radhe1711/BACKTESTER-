@@ -1,0 +1,290 @@
+"""Market replay engine: memory-mapped columns, one cursor per market, one clock.
+
+Each file is converted once into plain float64 columns on disk (see
+loader.mapped) and then memory-mapped, so replaying is slicing an array: there
+is no per-market prefetch buffer, no re-parse on Restart, and scroll-back goes
+all the way to the first row.  A market nobody is watching costs a file handle.
+
+The clock is event-paced, not wall-clock-paced: each frame it advances to the
+timestamp that delivers at most `budget` events to the busiest feed, so overnight
+and weekend gaps are skipped and tick data and daily bars replay at a usable
+speed through the same knob.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from loader import mapped
+
+BASE_RATE = 10.0          # events/second delivered to the busiest feed at 1x
+TICK_KEYS = ("ts", "bid", "ask", "close", "vol", "price")
+BAR_KEYS = ("ts", "open", "high", "low", "close", "vol")
+
+
+class Window:
+    """Read-only view of however much of a column set the replay has reached."""
+
+    def __init__(self, cols, pos):
+        self._c, self._pos = cols, pos
+
+    @property
+    def n(self):
+        return self._pos()
+
+    def view(self, key, start=0):
+        n = self._pos()
+        a = self._c.get(key)
+        if a is None:
+            return np.full(max(0, n - start), np.nan)
+        return np.asarray(a[start:n])
+
+
+class Feed:
+    """One market: a cursor over its cached columns, plus bars for tick data."""
+
+    def __init__(self, path, tf=60.0):
+        self.path = path
+        meta, self.c = mapped(path)
+        self.name, self.kind, self.cols = meta["name"], meta["kind"], meta["cols"]
+        self.ts = self.c["ts"]
+        self.n = int(meta["rows"])
+        self.i = 0
+        self.skipped = 0
+        self._span = 4096             # rows a cursor search may have to look at
+        self._last_at, self._last = -1, {}
+        self._day = self._day_base = None
+        self._day_i = 0
+        self.tf = float(tf)
+        self.has_quotes = self.kind == "tick" and "bid" in self.cols and "ask" in self.cols
+        self.ticks = Window(self.c, lambda: self.i) if self.kind == "tick" else None
+        self._bars = self._starts = None
+        self._build_bars()
+        self.bars = Window(self._bars if self.kind == "tick" else self.c, self._bar_count)
+
+    def __repr__(self):
+        return f"<Feed {self.name} {self.kind} {self.i:,}/{self.n:,}>"
+
+    # -- derived bars --------------------------------------------------------
+    def _build_bars(self):
+        """Bucket the whole tick file into bars once; replay then just slices."""
+        if self.kind != "tick":
+            return
+        ts, p = np.asarray(self.ts), np.asarray(self.c["price"])
+        bucket = np.floor(ts / self.tf) * self.tf
+        s = np.concatenate(([0], np.flatnonzero(np.diff(bucket)) + 1))
+        e = np.append(s[1:], ts.size) - 1
+        v = self.c.get("vol")
+        self._starts = s
+        self._bars = {"ts": bucket[s], "open": p[s],
+                      "high": np.fmax.reduceat(p, s), "low": np.fmin.reduceat(p, s),
+                      "close": p[e],
+                      "vol": (np.add.reduceat(np.nan_to_num(np.asarray(v)), s)
+                              if v is not None else np.zeros(s.size))}
+
+    def _bar_count(self):
+        if self.kind != "tick":
+            return self.i
+        return 0 if not self.i else int(np.searchsorted(self._starts, self.i - 1, "right"))
+
+    def bar_view(self):
+        """Bars reached so far; the last one is recomputed from ticks delivered."""
+        if self.kind != "tick":
+            return {k: (np.asarray(self.c[k][:self.i]) if k in self.c
+                        else np.full(self.i, np.nan)) for k in BAR_KEYS}
+        k = self._bar_count()
+        if not k:
+            return {x: np.empty(0) for x in BAR_KEYS}
+        out = {x: np.array(self._bars[x][:k]) for x in BAR_KEYS}
+        p = np.asarray(self.c["price"][self._starts[k - 1]:self.i])
+        if p.size:
+            out["open"][-1], out["close"][-1] = p[0], p[-1]
+            out["high"][-1], out["low"][-1] = np.nanmax(p), np.nanmin(p)
+        return out
+
+    def set_tf(self, tf):
+        self.tf = float(tf)
+        self._build_bars()
+
+    # -- cursor --------------------------------------------------------------
+    @property
+    def count(self):
+        return self.i
+
+    @property
+    def eof(self):
+        return self.i >= self.n
+
+    def _pending(self):
+        return self.n - self.i
+
+    @property
+    def last(self):
+        """Latest row, cached per cursor position.
+
+        The watch list asks for it once per visible cell, and every field is a
+        separate read out of a memory-mapped column, so building it per cell was
+        the single biggest cost of a 500-row list.
+        """
+        if self._last_at == self.i:
+            return self._last
+        i = self.i - 1
+        if i < 0:
+            self._last_at, self._last = self.i, {}
+            return self._last
+        g = lambda k: float(self.c[k][i]) if k in self.c else np.nan
+        if self.kind == "tick":
+            d = {"ts": float(self.ts[i]), "bid": g("bid"), "ask": g("ask"),
+                 "price": g("price"), "vol": g("vol")}
+        else:
+            d = {"ts": float(self.ts[i]), "price": g("close"), "open": g("open"),
+                 "high": g("high"), "low": g("low"), "vol": g("vol"),
+                 "bid": np.nan, "ask": np.nan}
+        self._last_at, self._last = self.i, d
+        return d
+
+    def reset(self):
+        self.i = self.skipped = 0
+        self._last_at, self._last = -1, {}
+        self._day = self._day_base = None
+        self._day_i = 0
+
+    def day_change(self):
+        """Percent against the previous day's close, the way a broker shows it.
+
+        Anchoring to the first row instead would read +36000% on eleven years of
+        history.  The day boundary is searched once per day per market, and only
+        for the rows the watch list is actually showing.
+        """
+        L = self.last
+        px = L.get("price", np.nan)
+        if not np.isfinite(px):
+            return np.nan
+        day = L["ts"] - L["ts"] % 86400.0
+        if day != self._day:
+            col = self.c.get("price")
+            if col is None or not col.size:
+                return np.nan
+            # the cursor only moves forward, so the new day starts somewhere
+            # between the last one and here: searching the whole column instead
+            # costs 500 full-column binary searches a repaint on the wall view
+            lo = self._day_i if day > (self._day or -np.inf) else 0
+            j = lo + int(np.searchsorted(self.ts[lo:self.i], day, "left"))
+            self._day, self._day_i = day, j
+            self._day_base = float(col[j - 1 if j else 0])
+        base = self._day_base
+        return (px / base - 1.0) * 100.0 if base else np.nan
+
+    def next_ts(self):
+        return float(self.ts[self.i]) if self.i < self.n else None
+
+    def target_ts(self, budget):
+        """Timestamp that would deliver at most `budget` events to this feed."""
+        if self.i >= self.n:
+            return None
+        self._span = budget
+        return float(self.ts[min(self.i + budget, self.n) - 1])
+
+    def _upto(self, until):
+        """First row past `until`.
+
+        Searches only the slice the cursor can reach this frame: a binary search
+        over the whole column touches pages spread across the entire file, which
+        on 500 memory-mapped markets costs more than everything else put together.
+        """
+        lo, hi = self.i, self.n
+        if lo >= hi:
+            return lo
+        end = min(hi, lo + max(1, self._span) + 1)
+        j = lo + int(np.searchsorted(self.ts[lo:end], until, "right"))
+        if j < end or end == hi:
+            return j
+        return lo + int(np.searchsorted(self.ts[lo:hi], until, "right"))
+
+    def consume(self, until):
+        j = self._upto(until)
+        got = j - self.i
+        self.i = j
+        return got
+
+    def skip_to(self, until):
+        """Fast-forward without counting it as delivered (a file joining late)."""
+        j = self._upto(until)
+        self.skipped += j - self.i
+        self.i = j
+
+
+class Clock:
+    """Paces the feeds.
+
+    "independent" (default): every market advances on its own events, so files
+    covering different dates or different bar sizes all replay at a usable pace.
+    "synced": one simulated instant for all feeds -- correct for cross-market
+    work, but a market whose data starts later stays shut until the clock gets
+    there, exactly as it would in real trading.
+    """
+
+    def __init__(self, fps=30.0, mode="independent"):
+        self.feeds = []
+        self.fps = float(fps)
+        self.speed = 1.0
+        self.mode = mode
+        self.t = None
+        self.events = 0
+
+    def add(self, feed):
+        first = feed.next_ts()
+        if self.mode == "synced" and self.events:   # joining a replay under way
+            feed.skip_to(self.t)
+        elif first is not None:
+            self.t = first if self.t is None else min(self.t, first)
+        self.feeds.append(feed)
+
+    def set_mode(self, mode):
+        if mode != self.mode:
+            self.mode = mode
+            self.restart()
+
+    def remove(self, feed):
+        if feed in self.feeds:
+            self.feeds.remove(feed)
+        if not self.feeds:
+            self.t = None
+
+    def restart(self):
+        for f in self.feeds:
+            f.reset()
+        starts = [t for t in (f.next_ts() for f in self.feeds) if t is not None]
+        self.t = min(starts) if starts else None
+        self.events = 0
+
+    @property
+    def done(self):
+        return bool(self.feeds) and all(f.eof for f in self.feeds)
+
+    def want(self):
+        """Events per feed per frame the current speed asks for."""
+        return max(1, int(round(BASE_RATE * self.speed / self.fps)))
+
+    def step(self, budget=None):
+        """Advance one frame.  Returns events delivered."""
+        if budget is None:
+            budget = self.want()
+        if self.mode == "independent":
+            n, latest = 0, None
+            for f in self.feeds:
+                t = f.target_ts(budget)
+                if t is None:
+                    continue
+                n += f.consume(t)
+                latest = t if latest is None else max(latest, t)
+            if latest is not None:
+                self.t = latest
+            self.events += n
+            return n
+        targets = [t for t in (f.target_ts(budget) for f in self.feeds) if t is not None]
+        if not targets:
+            return 0
+        self.t = max(self.t or -np.inf, min(targets))
+        n = sum(f.consume(self.t) for f in self.feeds)
+        self.events += n
+        return n

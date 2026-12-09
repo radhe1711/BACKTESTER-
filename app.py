@@ -1,0 +1,1378 @@
+"""Market Replay - multi-market backtesting / replay terminal.
+
+    python app.py [file ...]
+
+One MDI subwindow per market, all driven by a single simulated clock.
+"""
+from __future__ import annotations
+
+import ctypes
+import datetime as dt
+from concurrent.futures import ThreadPoolExecutor
+import functools
+import os
+import sys
+import time
+import warnings
+
+import numpy as np
+import pyqtgraph as pg
+
+np.seterr(invalid="ignore")
+warnings.filterwarnings("ignore", "All-NaN slice", RuntimeWarning)
+from PySide6 import QtCore, QtGui, QtOpenGL, QtWidgets
+
+from engine import BAR_KEYS, BASE_RATE, Clock, Feed
+
+FPS = int(os.environ.get("MARKET_REPLAY_FPS", "144"))   # frames and clock steps/s
+WATCH_HZ = int(os.environ.get("MARKET_REPLAY_WATCH_HZ", "5"))  # readable, not smooth
+AUTO_CHART = 8    # open this many files as charts; past that, watch list only
+STEP_SHARE = 0.22     # share of a frame the data step may use ...
+PAINT_SHARE = 0.75    # ... and the share drawing may use. Measured separately:
+                      # one budget for both let the data step starve the charts.
+# Claude's palette: warm neutrals, clay accent, no cold blues. --light for the
+# daylight version of the same hues.
+THEMES = {
+    "light": dict(CANVAS="#E6E3D8", BG="#FAF9F5", PANEL="#F2F0E8", PLOT="#FDFCF9",
+                  FG="#23221F", DIM="#84817A", GRID="#E8E4D9", LINE="#DCD7C9",
+                  ACCENT="#C96442", ACCENT_HI="#B0523A", ON_ACCENT="#FDFCF9",
+                  UP="#1F7A5C", DOWN="#C2593A", BID="#1F7A5C", ASK="#C2593A",
+                  LAST="#8C8880", MARK="#3C3A36"),
+    "dark":  dict(CANVAS="#121211", BG="#1F1E1D", PANEL="#272625", PLOT="#1C1B1A",
+                  FG="#F2F0E9", DIM="#938F86", GRID="#2E2C29", LINE="#3B3834",
+                  ACCENT="#D97757", ACCENT_HI="#E68E6F", ON_ACCENT="#1A1917",
+                  UP="#5FA98A", DOWN="#E0785C", BID="#5FA98A", ASK="#E0785C",
+                  LAST="#8E8A82", MARK="#CFCBC1"),
+}
+DARK_UI = "--light" not in sys.argv
+_T = THEMES["dark" if DARK_UI else "light"]
+CANVAS, BG, PANEL, PLOT = _T["CANVAS"], _T["BG"], _T["PANEL"], _T["PLOT"]
+FG, DIM, GRID, LINE = _T["FG"], _T["DIM"], _T["GRID"], _T["LINE"]
+ACCENT, ACCENT_HI, ON_ACCENT = _T["ACCENT"], _T["ACCENT_HI"], _T["ON_ACCENT"]
+UP, DOWN, BID, ASK = _T["UP"], _T["DOWN"], _T["BID"], _T["ASK"]
+LAST, MARK = _T["LAST"], _T["MARK"]
+UI_FONT = "Segoe UI" if sys.platform == "win32" else "Helvetica Neue"
+SERIF = "Georgia"                                    # stand-in for Claude's display serif
+MONO = "Cascadia Mono" if sys.platform == "win32" else "Menlo"
+TIMEFRAMES = [("1s", 1), ("5s", 5), ("15s", 15), ("30s", 30), ("1m", 60), ("5m", 300),
+              ("15m", 900), ("30m", 1800), ("1h", 3600), ("4h", 14400), ("1d", 86400)]
+FILE_FILTER = ("Market data (*.csv *.txt *.tsv *.parquet *.pq *.feather *.arrow *.json "
+               "*.jsonl *.ndjson *.xlsx *.xls *.csv.gz *.gz);;All files (*)")
+
+ICON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "marketreplay.ico")
+GPU = "--gpu" in sys.argv   # start with the OpenGL viewport on; also a toolbar toggle
+pg.setConfigOptions(antialias=False, background=PLOT, foreground=DIM, useNumba=False,
+                    useOpenGL=GPU)
+
+
+@functools.cache
+def blank_icon():
+    pm = QtGui.QPixmap(1, 1)
+    pm.fill(QtCore.Qt.transparent)
+    return QtGui.QIcon(pm)
+
+
+@functools.cache          # creating a GL context costs ~0.2s; ask once
+def gpu_name():
+    """The GPU Qt's OpenGL actually got.
+
+    On a dual-GPU laptop opengl32 hands out whichever adapter Windows has set as
+    this executable's preference, so this is usually the integrated chip even when
+    a discrete card is present -- worth showing rather than assuming.
+    """
+    surf = QtGui.QOffscreenSurface()
+    surf.create()
+    ctx = QtGui.QOpenGLContext()
+    if not (ctx.create() and ctx.makeCurrent(surf)):
+        return "no OpenGL"
+    gl = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_uint)(ctx.getProcAddress("glGetString"))
+    name = gl(0x1F01).decode(errors="replace")
+    ctx.doneCurrent()
+    return name
+
+
+def fmt_time(t, with_ms=True):
+    if t is None or not np.isfinite(t):
+        return "--"
+    d = dt.datetime.fromtimestamp(float(t), dt.timezone.utc)
+    return d.strftime("%Y-%m-%d %H:%M:%S" + (".%f" if with_ms else ""))[: 23 if with_ms else 19]
+
+
+def digits_for(px):
+    if not np.isfinite(px) or px == 0:
+        return 2
+    return 5 if abs(px) < 20 else 3 if abs(px) < 2000 else 2
+
+
+def fmt_px(v, digits=5):
+    return "--" if v is None or not np.isfinite(v) else f"{v:,.{digits}f}"
+
+
+# ------------------------------------------------------------------ chart bits
+
+def bin_bars(x, o, h, l, c, cols):
+    """Collapse bars to at most `cols` pixel columns, OHLC-correctly.
+
+    A chart 700 px wide cannot show 5000 candles; drawing them anyway is most
+    of the cost of a zoomed-out view.  Returns the candle width to match.
+    """
+    n = x.size
+    if n <= cols:
+        return x, o, h, l, c, 0.7
+    s0 = np.unique(np.linspace(0, n, cols + 1).astype("int64"))[:-1]
+    end = np.append(s0[1:], n) - 1
+    step = (x[-1] - x[0]) / max(1, s0.size - 1)
+    return (x[s0], o[s0], np.fmax.reduceat(h, s0), np.fmin.reduceat(l, s0),
+            c[end], step * 0.7)
+
+
+class CandleItem(pg.GraphicsObject):
+    """Candles as four batched polylines, drawn straight onto the painter.
+
+    The first version drew one QPainter call per candle into a QPicture: 349
+    calls and 2.1 ms a refresh, which was most of what a chart cost per frame.
+    Wicks and bodies are both vertical lines, so each colour needs one call for
+    the wicks and one for the bodies with a pen as wide as a body.  Recording a
+    QPicture only to replay it (and asking it for its boundingRect, which
+    replays it again) is pure overhead once the drawing is batched.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._batches = []                 # (QPolygonF, QPen)
+        self._rect = QtCore.QRectF()
+
+    @staticmethod
+    def _pairs(x0, y0, x1, y1):
+        """Interleave two endpoint arrays into the point list drawLines wants."""
+        xs = np.empty(x0.size * 2)
+        ys = np.empty(x0.size * 2)
+        xs[0::2], xs[1::2] = x0, x1
+        ys[0::2], ys[1::2] = y0, y1
+        return pg.functions.arrayToQPolygonF(xs, ys)
+
+    def set_data(self, x, o, h, l, c, width=0.7):
+        self._batches = []
+        if x.size:
+            ok = np.isfinite(h + l + o + c)
+            rising = np.asarray(c >= o)
+            # a body thinner than this is a doji: give it a visible minimum
+            thin = float(np.nanmax(h) - np.nanmin(l)) * 0.001 or 1e-12
+            lo_body = np.minimum(o, c)
+            hi_body = np.maximum(lo_body + thin, np.maximum(o, c))
+            for mask, colour in ((rising & ok, UP), (~rising & ok, DOWN)):
+                if not mask.any():
+                    continue
+                xm = x[mask]
+                wick = QtGui.QPen(QtGui.QColor(colour))
+                wick.setCosmetic(True)
+                body = QtGui.QPen(QtGui.QColor(colour))
+                body.setWidthF(width)              # the body IS a fat wick
+                body.setCapStyle(QtCore.Qt.FlatCap)
+                self._batches.append((self._pairs(xm, l[mask], xm, h[mask]), wick))
+                self._batches.append(
+                    (self._pairs(xm, lo_body[mask], xm, hi_body[mask]), body))
+            # computed, not measured off a QPicture: boundingRect() replays the
+            # whole recording and cost 0.4 ms a refresh on its own
+            x0, x1 = float(np.min(x)), float(np.max(x))
+            y0, y1 = float(np.nanmin(l)), float(np.nanmax(h))
+            self._rect = QtCore.QRectF(x0 - width, y0, (x1 - x0) + 2 * width, y1 - y0)
+        else:
+            self._rect = QtCore.QRectF()
+        self.prepareGeometryChange()
+        self.informViewBoundsChanged()
+        self.update()
+
+    def paint(self, p, *_):
+        for poly, pen in self._batches:
+            p.setPen(pen)
+            p.drawLines(poly)
+
+    def boundingRect(self):
+        return self._rect
+
+
+class TimeAxis(pg.AxisItem):
+    """Bar-index axis labelled with the timestamp of each bar (no weekend gaps)."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.ts = np.empty(0)
+
+    def tickStrings(self, values, scale, spacing):
+        n = self.ts.size
+        if not n:
+            return ["" for _ in values]
+        seen = [self.ts[i] for i in (int(round(v)) for v in values)
+                if 0 <= i < n and np.isfinite(self.ts[i])]
+        span = float(seen[-1] - seen[0]) if len(seen) > 1 else 0.0
+        fmt = ("%Y-%m" if span > 180 * 86400 else "%m-%d" if span > 2 * 86400
+               else "%d %H:%M" if span > 3 * 3600 else "%H:%M:%S")
+        out = []
+        for v in values:
+            i = int(round(v))
+            if 0 <= i < n and np.isfinite(self.ts[i]):
+                out.append(dt.datetime.fromtimestamp(float(self.ts[i]), dt.timezone.utc).strftime(fmt))
+            else:
+                out.append("")
+        return out
+
+
+class Chart(pg.PlotWidget):
+    """Plot whose wheel zooms the number of visible bars while following the tape."""
+
+    def __init__(self, axis):
+        super().__init__(axisItems={"bottom": axis})
+        self.view_bars = 240
+        self.follow = True
+
+    def wheelEvent(self, ev):
+        if self.follow:
+            factor = 1.25 if ev.angleDelta().y() < 0 else 1 / 1.25
+            self.view_bars = int(min(20000, max(20, self.view_bars * factor)))
+            ev.accept()
+        else:
+            super().wheelEvent(ev)
+
+
+# --------------------------------------------------------------- market window
+
+class MarketWindow(QtWidgets.QWidget):
+    def __init__(self, feed: Feed, on_close):
+        super().__init__()
+        self.feed = feed
+        self.on_close = on_close
+        self._seen = -1
+        self._dirty = True
+        self._yr = None
+        self._mark_text = None
+        mono = QtGui.QFont(MONO, 9)
+
+        self.view = QtWidgets.QComboBox()
+        if feed.kind == "tick":
+            self.view.addItems(["Quotes", "Candles"])
+            self.view.setCurrentIndex(0 if feed.has_quotes else 1)
+        else:
+            self.view.addItems(["Candles"])
+            self.view.setEnabled(False)
+        self.view.currentIndexChanged.connect(self._changed)
+
+        self.tf = QtWidgets.QComboBox()
+        self.tf.addItems([n for n, _ in TIMEFRAMES])
+        self.tf.setCurrentIndex([s for _, s in TIMEFRAMES].index(60))
+        self.tf.setEnabled(feed.kind == "tick")
+        self.tf.currentIndexChanged.connect(self._retimeframe)
+
+        self.follow = QtWidgets.QCheckBox("Follow")
+        self.follow.setChecked(True)
+        self.follow.toggled.connect(self._changed)
+
+        self.readout = QtWidgets.QLabel("")
+        self.readout.setFont(mono)
+        self.readout.setTextFormat(QtCore.Qt.RichText)
+
+        title = QtWidgets.QLabel(feed.name)
+        title.setObjectName("symbol")
+        badge = QtWidgets.QLabel("TICK" if feed.kind == "tick" else "OHLC")
+        badge.setObjectName("badge")
+
+        def field(text):
+            lab = QtWidgets.QLabel(text)
+            lab.setObjectName("field")
+            return lab
+
+        bar = QtWidgets.QHBoxLayout()
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(8)
+        bar.addWidget(title)
+        bar.addWidget(badge)
+        bar.addStretch(1)
+        for w in (field("View"), self.view, field("TF"), self.tf, self.follow):
+            bar.addWidget(w)
+        rows = QtWidgets.QVBoxLayout()
+        rows.setContentsMargins(11, 7, 11, 7)
+        rows.setSpacing(5)
+        rows.addLayout(bar)
+        rows.addWidget(self.readout)
+        head = QtWidgets.QFrame()
+        head.setObjectName("head")
+        head.setLayout(rows)
+
+        self.axis = TimeAxis(orientation="bottom")
+        self.chart = Chart(self.axis)
+        pi = self.chart.getPlotItem()
+        self.chart.setBackground(PLOT)
+        pi.showGrid(x=True, y=True, alpha=0.45 if DARK_UI else 0.25)
+        pi.showAxis("right")
+        pi.getAxis("right").setWidth(74)
+        pi.hideAxis("left")
+        pi.setMenuEnabled(False)
+        pi.setClipToView(True)
+        for name in ("bottom", "right"):
+            ax = pi.getAxis(name)
+            ax.setStyle(autoExpandTextSpace=False, showValues=True, tickLength=4)
+            ax.setPen(pg.mkPen(LINE))
+            ax.setTextPen(pg.mkPen(DIM))
+            ax.setTickFont(QtGui.QFont(MONO, 8))
+        self.candles = CandleItem()
+        pi.addItem(self.candles)
+        self.curves = {
+            "bid": pi.plot(pen=pg.mkPen(BID, width=1), stepMode="right"),
+            "ask": pi.plot(pen=pg.mkPen(ASK, width=1), stepMode="right"),
+            "last": pi.plot(pen=pg.mkPen(LAST, width=1, style=QtCore.Qt.DotLine)),
+        }
+        for c in self.curves.values():
+            c.setDownsampling(auto=True, method="peak")
+        self.mark = pg.InfiniteLine(angle=0, movable=False,
+                                    pen=pg.mkPen(MARK, width=1, style=QtCore.Qt.DashLine),
+                                    label="", labelOpts={"position": 0.015, "color": ON_ACCENT,
+                                                         "fill": ACCENT, "movable": False,
+                                                         "anchors": [(0, 0.5), (0, 0.5)]})
+        pi.addItem(self.mark, ignoreBounds=True)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        lay.addWidget(head)
+        lay.addWidget(self.chart)
+        self.setWindowTitle(os.path.basename(feed.path))
+
+    # -- controls ------------------------------------------------------------
+    def _changed(self, *_):
+        self.chart.follow = self.follow.isChecked()
+        self.chart.getPlotItem().getViewBox().setMouseEnabled(not self.chart.follow,
+                                                              not self.chart.follow)
+        self._dirty = True
+        self._yr = None
+        self.refresh(force=True)
+
+    def _retimeframe(self, *_):
+        self.feed.set_tf(TIMEFRAMES[self.tf.currentIndex()][1])
+        self.refresh(force=True)
+
+    def closeEvent(self, ev):
+        self.on_close(self)
+        super().closeEvent(ev)
+
+    # -- painting ------------------------------------------------------------
+    def refresh(self, force=False):
+        f = self.feed
+        if not force and f.count == self._seen and not self._dirty:
+            return
+        self._seen, self._dirty = f.count, False
+        quotes = f.kind == "tick" and self.view.currentText() == "Quotes"
+        n_show = self.chart.view_bars
+
+        if quotes:
+            t = f.ticks
+            lo = max(0, t.n - n_show) if self.chart.follow else 0
+            x = np.arange(lo, t.n, dtype="float64")
+            self.axis.ts = t.view("ts")
+            self.candles.set_data(np.empty(0), *[np.empty(0)] * 4)
+            for key in ("bid", "ask"):
+                self.curves[key].setData(x, t.view(key, lo))
+            last = t.view("close", lo)
+            self.curves["last"].setData(x, last if np.isfinite(last).any() else np.full(x.size, np.nan))
+            hi_src = [t.view("bid", lo), t.view("ask", lo), last]
+            total = t.n
+        else:
+            b = f.bar_view()
+            total = b["ts"].size
+            lo = max(0, total - n_show) if self.chart.follow else 0
+            x = np.arange(lo, total, dtype="float64")
+            self.axis.ts = b["ts"]
+            for c in self.curves.values():
+                c.setData(np.empty(0), np.empty(0))
+            o, h, l, cl = (b[k][lo:] for k in ("open", "high", "low", "close"))
+            cols = max(60, self.chart.viewport().width() // 3)    # >=3 px a candle
+            self.candles.set_data(*bin_bars(x, o, h, l, cl, cols))
+            hi_src = [h, l]
+
+        if self.chart.follow and x.size:
+            vb = self.chart.getPlotItem().getViewBox()
+            vals = np.concatenate([v for v in hi_src if v.size])
+            vals = vals[np.isfinite(vals)]
+            if vals.size:
+                top, bot = float(vals.max()), float(vals.min())
+                pad = (top - bot) * 0.08 or max(abs(top) * 1e-4, 1e-9)
+                lo_y, hi_y = bot - pad, top + pad
+                cur = self._yr
+                # hysteresis: only rescale when price leaves the band or the band is
+                # twice as tall as it needs to be -- a Y range that moves every frame
+                # makes pyqtgraph rebuild the price axis and grid every frame.
+                if (cur is None or lo_y < cur[0] or hi_y > cur[1]
+                        or (hi_y - lo_y) * 2 < cur[1] - cur[0]):
+                    self._yr = (lo_y - pad, hi_y + pad)
+            # span a fixed n_show bars even before that many exist, or the first
+            # few candles are stretched across the whole window
+            left = total - n_show if self.chart.follow else lo
+            vb.setRange(xRange=(left, total + max(1.0, n_show * 0.02)),
+                        yRange=self._yr, padding=0)
+
+        px = f.last.get("price", np.nan) if f.last else np.nan
+        digits = digits_for(px)
+        if np.isfinite(px):
+            self.mark.setPos(px)
+            text = f"{px:,.{digits}f}"
+            if text != self._mark_text:
+                self._mark_text = text
+                self.mark.label.setText(text)
+            self.mark.setVisible(True)
+        else:
+            self.mark.setVisible(False)
+        self.readout.setText(self._text(digits, total))
+
+
+    def _text(self, digits, shown):
+        f, L = self.feed, self.feed.last or {}
+        cell = lambda name, val, colour=FG: (
+            f"<span style='color:{DIM}'>{name}</span> "
+            f"<span style='color:{colour}'>{val}</span>")
+        parts = []
+        if f.kind == "tick":
+            bid, ask = L.get("bid", np.nan), L.get("ask", np.nan)
+            spread = ask - bid if np.isfinite(bid) and np.isfinite(ask) else np.nan
+            parts += [cell("BID", fmt_px(bid, digits), BID), cell("ASK", fmt_px(ask, digits), ASK),
+                      cell("SPR", fmt_px(spread, digits))]
+        else:
+            parts += [cell("O", fmt_px(L.get("open"), digits)), cell("H", fmt_px(L.get("high"), digits)),
+                      cell("L", fmt_px(L.get("low"), digits))]
+        if f.kind != "tick":
+            vol = L.get("vol", np.nan)
+            parts.append(cell("V", f"{vol:,.0f}" if np.isfinite(vol) else "--"))
+        parts += [cell("LAST", fmt_px(L.get("price"), digits), ACCENT),
+                  cell("", fmt_time(L.get("ts"), f.kind == "tick")[5:] if f.kind == "tick"
+                       else fmt_time(L.get("ts"), False)[:16], DIM),
+                  cell("TICKS" if f.kind == "tick" and self.view.currentText() == "Quotes" else "BARS",
+                       f"{shown:,}")]
+        if f.eof and not f._pending():
+            parts.append(f"<span style='color:{DOWN}'>END</span>")
+        return " &nbsp; ".join(parts)
+
+
+GL_LINES, GL_FLOAT, GL_COLOR_BUFFER_BIT = 0x0001, 0x1406, 0x4000
+WALL_VERT = """#version 330 core
+layout(location = 0) in vec2 pos;
+uniform vec2 vp;
+void main() { gl_Position = vec4(pos.x / vp.x * 2.0 - 1.0,
+                                 1.0 - pos.y / vp.y * 2.0, 0.0, 1.0); }"""
+WALL_FRAG = """#version 330 core
+uniform vec4 col;
+out vec4 frag;
+void main() { frag = col; }"""
+
+
+def _rgba(name):
+    c = QtGui.QColor(name)
+    return c.redF(), c.greenF(), c.blueF(), 1.0
+
+
+class WallMixin:
+    """Grid layout for every loaded market, shared by the two wall renderers.
+
+    One widget draws every market.  500 chart windows takes 2.5 minutes to open
+    and redraws each chart about once a minute: Qt costs more per window than
+    the data costs per market, so the whole wall is laid out as one matrix and
+    drawn as two polyline batches -- one for markets up, one for down.
+    """
+
+    def _init_wall(self, feeds):
+        self.feeds = feeds                 # callable -> list of Feed
+        self.cells = []                    # (rect, feed), rebuilt when the grid moves
+        self._geom_key = self._geom = None
+        self._buf = self._xs = self._ys = None
+        self._pending = False
+
+    def ask(self):
+        """Request a repaint, but never queue one on top of a paint still due.
+
+        At 144 Hz an update() every frame can out-run the paint it asked for,
+        and Qt then serves timers ahead of the paint queue until nothing is
+        drawn at all -- measured: 0 repaints a second.
+        """
+        if not self._pending:
+            self._pending = True
+            self.update()
+
+    def mouseDoubleClickEvent(self, ev):
+        for rect, feed in self.cells:
+            if rect.contains(ev.position().toPoint()):
+                self.picked.emit(feed)
+                return
+
+    def _grid(self, n, W, H):
+        """Cell rectangles. Recomputed only when the window or the count changes."""
+        if self._geom_key == (n, W, H):
+            return self._geom
+        cols = max(1, int(round((n * W / max(1, H)) ** 0.5)))
+        rows = max(1, -(-n // cols))
+        cw, ch = W / cols, H / rows
+        self.cells = [(QtCore.QRect(int(k % cols * cw), int(k // cols * ch),
+                                    int(cw), int(ch)), None) for k in range(n)]
+        self._geom_key, self._geom = (n, W, H), (cols, rows, cw, ch)
+        return self._geom
+
+    def _layout(self, feeds, W, H):
+        """Scale every market's closes into its own cell.
+
+        One (n, want) matrix instead of n little arrays: the whole wall is
+        placed in a handful of numpy calls rather than one trip through the
+        interpreter per market.  X and Y are views into buffers that carry a
+        spare NaN column at the end, which is what separates one cell's
+        polyline from the next when QPainter draws them in one path.
+        """
+        n = len(feeds)
+        cols, rows, cw, ch = self._grid(n, W, H)
+        pad = 3.0
+        want = max(8, int(cw - 2 * pad))
+        # 1000 text draws is most of the cost of a 500-cell wall, and 7pt in a
+        # 77px cell is unreadable anyway: label only when the cells are big
+        label = cw >= 96 and ch >= 48
+        if self._buf is None or self._buf.shape != (n, want + 1):
+            self._buf = np.empty((n, want + 1))
+            self._xs = np.empty((n, want + 1))
+            self._ys = np.empty((n, want + 1))
+        M, XS, YS = self._buf, self._xs, self._ys
+        M[:, -1] = XS[:, -1] = YS[:, -1] = np.nan
+        body = M[:, :want]
+        body[:] = np.nan
+        for k, f in enumerate(feeds):
+            y = f.bars.view("close")
+            if y.size:
+                body[k, max(0, want - y.size):] = y[-want:]   # newest at the right
+        lo = np.nanmin(body, axis=1)
+        hi = np.nanmax(body, axis=1)
+        span = np.where(hi > lo, hi - lo, 1.0)
+        cy = ((np.arange(n) // cols) * ch)[:, None]
+        height = max(2.0, ch - 2 * pad - (12.0 if label else 0.0))
+        YS[:, :want] = (cy + ch - pad) - (body - lo[:, None]) / span[:, None] * height
+        XS[:, :want] = ((np.arange(n) % cols) * cw + pad)[:, None] \
+            + np.linspace(0.0, cw - 2 * pad, want)[None, :]
+        if self.cells and self.cells[0][1] is not feeds[0]:
+            self.cells = [(r, f) for (r, _), f in zip(self.cells, feeds)]
+        has = np.isfinite(body).any(axis=1)
+        first = body[np.arange(n), np.argmax(np.isfinite(body), axis=1)]
+        # up or down over the window: first drawn point against the last
+        up = np.nan_to_num(body[:, -1] - first, nan=0.0) >= 0
+        return cols, rows, cw, ch, want, label, up, has
+
+    def _labels(self, p, label):
+        if not label:
+            return
+        font = p.font()
+        font.setPointSizeF(7.5)
+        p.setFont(font)
+        for rect, f in self.cells:
+            if f is None:
+                continue
+            chg = f.day_change()
+            p.setPen(QtGui.QColor(FG))
+            p.drawText(rect.adjusted(4, 2, -4, 0),
+                       QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop, f.name[:11])
+            if np.isfinite(chg):
+                p.setPen(QtGui.QColor(UP if chg >= 0 else DOWN))
+                p.drawText(rect.adjusted(4, 2, -4, 0),
+                           QtCore.Qt.AlignRight | QtCore.Qt.AlignTop, f"{chg:+.1f}")
+
+    def _draw_raster(self, p):
+        """QPainter version: two paths, NaN-separated. The fallback, and the
+        reference the GPU version is checked against."""
+        feeds = self.feeds()
+        n = len(feeds)
+        W, H = self.width(), self.height()
+        p.fillRect(0, 0, W, H, QtGui.QColor(CANVAS))
+        if not n:
+            p.setPen(QtGui.QColor(DIM))
+            p.drawText(QtCore.QRect(0, 0, W, H), QtCore.Qt.AlignCenter,
+                       "no data loaded  -  Ctrl+O")
+            return
+        cols, rows, cw, ch, want, label, up, has = self._layout(feeds, W, H)
+        for mask, colour in ((up & has, UP), (~up & has, DOWN)):
+            if not mask.any():
+                continue
+            pen = QtGui.QPen(QtGui.QColor(colour))
+            pen.setCosmetic(True)
+            p.setPen(pen)
+            p.drawPath(pg.functions.arrayToQPath(self._xs[mask].ravel(),
+                                                 self._ys[mask].ravel(),
+                                                 connect="finite"))
+        p.setPen(QtGui.QColor(GRID))
+        for c in range(1, cols):
+            p.drawLine(QtCore.QPointF(c * cw, 0), QtCore.QPointF(c * cw, H))
+        for r in range(1, rows):
+            p.drawLine(QtCore.QPointF(0, r * ch), QtCore.QPointF(W, r * ch))
+        self._labels(p, label)
+
+
+class WallView(WallMixin, QtWidgets.QWidget):
+    """The CPU wall: every market as a sparkline, drawn by QPainter."""
+
+    picked = QtCore.Signal(object)
+    backend = "CPU"
+
+    def __init__(self, feeds):
+        super().__init__()
+        self._init_wall(feeds)
+        self.setAutoFillBackground(True)
+        pal = self.palette()
+        pal.setColor(QtGui.QPalette.Window, QtGui.QColor(CANVAS))
+        self.setPalette(pal)
+
+    def paintEvent(self, _ev):
+        self._pending = False
+        self._draw_raster(QtGui.QPainter(self))
+
+
+class GLWall(WallMixin, QtOpenGL.QOpenGLWindow):
+    """The GPU wall: the same layout, uploaded once a frame and drawn as lines.
+
+    QPainter spends ~2.7 ms rasterising 23k line segments and another ~2 ms
+    blitting a 1600x900 backing store; the same segments through one vertex
+    buffer cost 0.2 ms and no blit.
+
+    This is a QOpenGLWindow in a window container, not a QOpenGLWidget: a
+    QOpenGLWidget renders to an FBO that Qt then composites into the parent's
+    backing store, and that composite is the whole cost.  Measured with the
+    same 23k segments inside the same main window: QOpenGLWidget 85 paints/s,
+    QOpenGLWindow 466.
+    """
+
+    picked = QtCore.Signal(object)
+    backend = "GPU"
+
+    def __init__(self, feeds):
+        super().__init__()
+        self._init_wall(feeds)
+        self._ok = False
+        self._prog = self._vbo = self._vao = None
+        self._verts = None
+        fmt = QtGui.QSurfaceFormat()
+        fmt.setVersion(3, 3)
+        fmt.setProfile(QtGui.QSurfaceFormat.CoreProfile)
+        fmt.setSwapInterval(0)      # else the wall is pinned to the monitor's rate
+        self.setFormat(fmt)
+
+    def initializeGL(self):
+        try:
+            prog = QtOpenGL.QOpenGLShaderProgram(self)
+            ok = prog.addShaderFromSourceCode(QtOpenGL.QOpenGLShader.Vertex, WALL_VERT)
+            ok &= prog.addShaderFromSourceCode(QtOpenGL.QOpenGLShader.Fragment, WALL_FRAG)
+            ok &= prog.link()
+            if not ok:
+                raise RuntimeError(prog.log())
+            self._vao = QtOpenGL.QOpenGLVertexArrayObject(self)
+            self._vao.create()
+            self._vbo = QtOpenGL.QOpenGLBuffer(QtOpenGL.QOpenGLBuffer.VertexBuffer)
+            self._vbo.create()
+            self._vbo.setUsagePattern(QtOpenGL.QOpenGLBuffer.StreamDraw)
+            self._prog, self._ok = prog, True
+        except Exception as exc:            # no GL, no 3.3, driver trouble
+            self.backend = f"CPU (no GL: {exc})"
+            self._ok = False
+
+    def _segments(self, want, rows_mask):
+        """(m, want) polylines -> a flat GL_LINES vertex array."""
+        x = self._xs[rows_mask, :want]
+        y = self._ys[rows_mask, :want]
+        if x.shape[0] == 0 or want < 2:
+            return None
+        # a market with fewer bars than the cell is wide has leading NaNs:
+        # pin them to its first real point so they draw as zero-length segments
+        firsty = y[np.arange(y.shape[0]), np.argmax(np.isfinite(y), axis=1)]
+        y = np.where(np.isfinite(y), y, firsty[:, None])
+        out = np.empty((x.shape[0], want - 1, 2, 2), dtype=np.float32)
+        out[:, :, 0, 0] = x[:, :-1]
+        out[:, :, 0, 1] = y[:, :-1]
+        out[:, :, 1, 0] = x[:, 1:]
+        out[:, :, 1, 1] = y[:, 1:]
+        return out.reshape(-1, 2)
+
+    def _grid_lines(self, cols, rows, cw, ch, W, H):
+        v = np.empty((cols - 1 + rows - 1, 2, 2), dtype=np.float32)
+        c = np.arange(1, cols) * cw
+        r = np.arange(1, rows) * ch
+        v[:cols - 1, 0, 0] = v[:cols - 1, 1, 0] = c
+        v[:cols - 1, 0, 1], v[:cols - 1, 1, 1] = 0.0, H
+        v[cols - 1:, 0, 1] = v[cols - 1:, 1, 1] = r
+        v[cols - 1:, 0, 0], v[cols - 1:, 1, 0] = 0.0, W
+        return v.reshape(-1, 2)
+
+    def paintGL(self):
+        self._pending = False
+        if not self._ok:
+            self._draw_raster(QtGui.QPainter(self))
+            return
+        feeds = self.feeds()
+        W, H = self.width(), self.height()
+        f = QtGui.QOpenGLContext.currentContext().functions()
+        f.glClearColor(*_rgba(CANVAS))
+        f.glClear(GL_COLOR_BUFFER_BIT)
+        if not feeds:
+            p = QtGui.QPainter(self)
+            p.setPen(QtGui.QColor(DIM))
+            p.drawText(QtCore.QRect(0, 0, W, H), QtCore.Qt.AlignCenter,
+                       "no data loaded  -  Ctrl+O")
+            return
+        cols, rows, cw, ch, want, label, up, has = self._layout(feeds, W, H)
+        batches, parts = [], []
+        for mask, colour in ((up & has, UP), (~up & has, DOWN)):
+            seg = self._segments(want, mask) if mask.any() else None
+            if seg is not None:
+                parts.append(seg)
+                batches.append((seg.shape[0], colour))
+        grid = self._grid_lines(cols, rows, cw, ch, W, H)
+        if grid.size:
+            parts.append(grid)
+            batches.append((grid.shape[0], GRID))
+        if not parts:
+            return
+        verts = np.concatenate(parts) if len(parts) > 1 else parts[0]
+        self._prog.bind()
+        self._vao.bind()
+        self._vbo.bind()
+        raw = verts.tobytes()
+        self._vbo.allocate(raw, len(raw))
+        self._prog.enableAttributeArray(0)
+        self._prog.setAttributeBuffer(0, GL_FLOAT, 0, 2, 0)
+        self._prog.setUniformValue("vp", float(W), float(H))
+        at = 0
+        for count, colour in batches:
+            self._prog.setUniformValue("col", *_rgba(colour))
+            f.glDrawArrays(GL_LINES, at, count)
+            at += count
+        self._vbo.release()
+        self._vao.release()
+        self._prog.release()
+        if label:
+            self._labels(QtGui.QPainter(self), label)
+
+
+def make_wall(feeds):
+    """-> (renderer, widget to put in the layout).
+
+    The GPU wall is a QOpenGLWindow, so it needs a container widget; the
+    QPainter wall is its own widget.  --cpu-wall forces the second.
+    """
+    if "--cpu-wall" not in sys.argv:
+        try:
+            gl = GLWall(feeds)
+            host = QtWidgets.QWidget.createWindowContainer(gl)
+            host.setFocusPolicy(QtCore.Qt.StrongFocus)
+            return gl, host
+        except Exception:
+            pass
+    w = WallView(feeds)
+    return w, w
+
+
+class WatchModel(QtCore.QAbstractTableModel):
+    """Every loaded market as one row.
+
+    500 charts cannot be drawn; 500 rows can.  The table asks for the cells it
+    can see and nothing else, so cost follows the viewport, not the symbol count.
+    """
+
+    HEAD = ("Symbol", "Kind", "Last", "Chg %", "Bid", "Ask")
+
+    def __init__(self):
+        super().__init__()
+        self.feeds = []
+        self._chg = {}            # id(feed) -> (bar count, day change)
+
+    def add(self, feeds):
+        if not feeds:
+            return
+        n = len(self.feeds)
+        self.beginInsertRows(QtCore.QModelIndex(), n, n + len(feeds) - 1)
+        self.feeds.extend(feeds)
+        self.endInsertRows()
+
+    def clear(self):
+        self.beginResetModel()
+        self.feeds = []
+        self._chg.clear()
+        self.endResetModel()
+
+    def rowCount(self, parent=QtCore.QModelIndex()):
+        return 0 if parent.isValid() else len(self.feeds)
+
+    def columnCount(self, parent=QtCore.QModelIndex()):
+        return len(self.HEAD)
+
+    def headerData(self, i, orient, role=QtCore.Qt.DisplayRole):
+        if role == QtCore.Qt.DisplayRole and orient == QtCore.Qt.Horizontal:
+            return self.HEAD[i]
+        return None
+
+    def change(self, f):
+        seen = self._chg.get(id(f))
+        if seen is None or seen[0] != f.count:
+            seen = (f.count, f.day_change())
+            self._chg[id(f)] = seen
+        return seen[1]
+
+    def data(self, index, role=QtCore.Qt.DisplayRole):
+        f = self.feeds[index.row()]
+        col, L = index.column(), (f.last or {})
+        px = L.get("price", np.nan)
+        if role == QtCore.Qt.DisplayRole:
+            d = digits_for(px)
+            if col == 0:
+                return f.name
+            if col == 1:
+                return "TICK" if f.kind == "tick" else "OHLC"
+            if col == 2:
+                return fmt_px(px, d)
+            if col == 3:
+                c = self.change(f)
+                return "--" if not np.isfinite(c) else f"{c:+.2f}"
+            if col == 4:
+                return fmt_px(L.get("bid", np.nan), d)
+            return fmt_px(L.get("ask", np.nan), d)
+        if role == QtCore.Qt.ForegroundRole and col == 3:
+            c = self.change(f)
+            if np.isfinite(c) and c:
+                return QtGui.QBrush(QtGui.QColor(UP if c > 0 else DOWN))
+        if role == QtCore.Qt.TextAlignmentRole and col >= 2:
+            return int(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        return None
+
+    def tick(self, first=0, last=None):
+        """Repaint the live columns of the rows the user can actually see.
+
+        Telling the view that all 499 rows changed makes it walk all 499; with
+        a 40-row viewport that was a ~20 ms hitch ten times a second."""
+        if not self.feeds:
+            return
+        last = len(self.feeds) - 1 if last is None else min(last, len(self.feeds) - 1)
+        if last < first:
+            return
+        self.dataChanged.emit(self.index(first, 2), self.index(last, 5),
+                              [QtCore.Qt.DisplayRole, QtCore.Qt.ForegroundRole])
+
+
+# ------------------------------------------------------------------ main window
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self, paths=()):
+        super().__init__()
+        self.setWindowTitle("Market Replay")
+        self.resize(1480, 900)
+        self.clock = Clock(fps=FPS)
+        self.windows: list[MarketWindow] = []
+        self.playing = False
+        self._eps = 0.0
+        self._last_frame = time.perf_counter()
+        self._cursor = 0
+        self._per_frame = 1
+        self._ontime = 0
+        self._events = 5_000          # events a frame may move; adapts to the machine
+        self._step = 0.0              # last frame's data-step time
+
+        self._pool = None
+        self._futures = []
+        self._failed = []
+        self._auto_chart = True
+        self._watch_due = 0.0
+        self._said = {}
+
+        self.mdi = QtWidgets.QMdiArea()
+        self.mdi.setViewMode(QtWidgets.QMdiArea.SubWindowView)
+        self.mdi.setBackground(QtGui.QColor(CANVAS))
+        self.wall, self.wall_host = make_wall(lambda: self.wmodel.feeds)
+        self.wall.picked.connect(self._pick_from_wall)
+        self.stack = QtWidgets.QStackedWidget()
+        self.stack.addWidget(self.mdi)
+        self.stack.addWidget(self.wall_host)
+        self.setCentralWidget(self.stack)
+
+        self._build_watch()
+        self._build_toolbar()
+        self._build_status()
+
+        self.loader = QtCore.QTimer(self)
+        self.loader.timeout.connect(self._drain)
+        self._to_chart = []
+        self.charter = QtCore.QTimer(self)
+        self.charter.timeout.connect(self._chart_some)
+        self.setStyleSheet(STYLE)
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.setTimerType(QtCore.Qt.PreciseTimer)
+        self.timer.timeout.connect(self._frame)
+        self.timer.start(int(1000 / FPS))
+
+        if paths:
+            self.load(list(paths))
+
+    # -- chrome --------------------------------------------------------------
+    def _build_watch(self):
+        self.wmodel = WatchModel()
+        self.watch = QtWidgets.QTableView()
+        self.watch.setModel(self.wmodel)
+        self.watch.setFont(QtGui.QFont(MONO, 9))
+        self.watch.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.watch.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
+        self.watch.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.watch.setShowGrid(False)
+        self.watch.setAlternatingRowColors(True)
+        self.watch.setWordWrap(False)
+        self.watch.doubleClicked.connect(
+            lambda ix: self.open_chart(self.wmodel.feeds[ix.row()]))
+        vh = self.watch.verticalHeader()
+        vh.setVisible(False)
+        vh.setSectionResizeMode(QtWidgets.QHeaderView.Fixed)   # uniform rows = fast scroll
+        vh.setDefaultSectionSize(19)
+        hh = self.watch.horizontalHeader()
+        # Interactive, not ResizeToContents: that mode re-measures every row of the
+        # model on every data change, which is a full 500-symbol scan 5 times a second.
+        hh.setSectionResizeMode(QtWidgets.QHeaderView.Interactive)
+        hh.setStretchLastSection(True)
+        hh.setHighlightSections(False)
+        for i, wpx in enumerate((132, 46, 84, 68, 80, 80)):
+            self.watch.setColumnWidth(i, wpx)
+        self.dock = QtWidgets.QDockWidget("Market Watch", self)
+        self.dock.setObjectName("watch")
+        self.dock.setWidget(self.watch)
+        self.dock.setFeatures(QtWidgets.QDockWidget.DockWidgetMovable
+                              | QtWidgets.QDockWidget.DockWidgetClosable)
+        self.addDockWidget(QtCore.Qt.LeftDockWidgetArea, self.dock)
+        self.dock.setMinimumWidth(300)
+        self.resizeDocks([self.dock], [496], QtCore.Qt.Horizontal)
+
+    def _build_toolbar(self):
+        tb = self.addToolBar("main")
+        tb.setMovable(False)
+        tb.setIconSize(QtCore.QSize(16, 16))
+
+        def act(text, slot, shortcut=None, tip=""):
+            a = QtGui.QAction(text, self)
+            a.triggered.connect(slot)
+            if shortcut:
+                a.setShortcut(shortcut)
+            a.setToolTip(tip or text)
+            tb.addAction(a)
+            return a
+
+        act("Open Data...", self.pick_files, "Ctrl+O", "Add one or more data files (works while running)")
+        tb.addSeparator()
+        self.a_play = act("Play", self.toggle, "Space", "Start / pause the replay")
+        tb.widgetForAction(self.a_play).setProperty("primary", True)
+        act("Step", self.step_once, "S", "Advance a single frame")
+        act("Restart", self.restart, "R", "Rewind every market to the start")
+        tb.addSeparator()
+
+        tb.addWidget(self._field("Speed"))
+        self.speed = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.speed.setRange(1, 100)
+        self.speed.setValue(1)
+        self.speed.setFixedWidth(220)
+        self.speed.setTickPosition(QtWidgets.QSlider.TicksBelow)
+        self.speed.setTickInterval(10)
+        self.speed.valueChanged.connect(self._set_speed)
+        tb.addWidget(self.speed)
+        self.speed_label = QtWidgets.QLabel("1x")
+        self.speed_label.setFixedWidth(46)
+        self.speed_label.setAlignment(QtCore.Qt.AlignCenter)
+        self.speed_label.setFont(QtGui.QFont(MONO, 9))
+        tb.addWidget(self.speed_label)
+        for name, mult in (("Slow", 1), ("Fast", 25), ("Max", 100)):
+            act(name, lambda _=False, m=mult: self.speed.setValue(m), None, f"Set speed to {mult}x")
+        tb.addSeparator()
+        tb.addWidget(self._field("Clock"))
+        self.mode = QtWidgets.QComboBox()
+        self.mode.addItems(["Independent", "Synced"])
+        _tips = ("Independent: every market replays on its own events.",
+                 "Synced: one simulated instant for all markets (restarts the replay).")
+        self.mode.setToolTip(chr(10).join(_tips))
+        self.mode.currentTextChanged.connect(self._set_mode)
+        tb.addWidget(self.mode)
+        tb.addSeparator()
+        self.gpu = QtWidgets.QCheckBox("GPU")
+        self.gpu.setChecked(GPU)
+        self.gpu.setToolTip("Draw the charts through OpenGL instead of the CPU raster engine."
+                            + chr(10) + "The status bar names the GPU you actually get.")
+        self.gpu.toggled.connect(self._set_gpu)
+        tb.addWidget(self.gpu)
+        tb.addSeparator()
+        self.a_wall = act("Wall", self.toggle_wall, "Ctrl+G",
+                          "Every loaded market as one sparkline, in a single view")
+        act("Chart All", self.chart_all, None,
+            "Open a chart window for every loaded market (slow past ~50)")
+        act("Tile", self.mdi.tileSubWindows, None, "Tile the market windows")
+        act("Cascade", self.mdi.cascadeSubWindows)
+        act("Close Charts", self.mdi.closeAllSubWindows, None, "Close the chart windows")
+        act("Clear", self.clear_all, None, "Drop every loaded market")
+        tb.addSeparator()
+        act("Watch", lambda: self.dock.setVisible(not self.dock.isVisible()),
+            "Ctrl+W", "Show / hide the market watch list")
+
+    def _set_gpu(self, on):
+        pg.setConfigOptions(useOpenGL=on)        # applies to markets opened later
+        for w in self.windows:
+            w.chart.useOpenGL(on)
+            w.refresh(force=True)
+        self.statusBar().showMessage(
+            f"charts on {gpu_name()} via OpenGL" if on else "charts on the CPU raster engine", 4000)
+
+    @staticmethod
+    def _field(text):
+        lab = QtWidgets.QLabel(text)
+        lab.setObjectName("field")
+        lab.setContentsMargins(6, 0, 2, 0)
+        return lab
+
+    def _build_status(self):
+        sb = self.statusBar()
+        mono = QtGui.QFont(MONO, 9)
+        self.sim = QtWidgets.QLabel("no data loaded")
+        self.sim.setFont(mono)
+        self.stats = QtWidgets.QLabel("")
+        self.stats.setFont(mono)
+        sb.addWidget(self.sim, 1)
+        sb.addPermanentWidget(self.stats)
+
+    # -- data ----------------------------------------------------------------
+    def pick_files(self):
+        start = next((os.path.dirname(f.path) for f in reversed(self.wmodel.feeds)),
+                     os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data"))
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Open market data", start if os.path.isdir(start) else "", FILE_FILTER)
+        if paths:
+            self.load(paths)
+
+    def load(self, paths):
+        """Hand the files to a thread pool; rows appear as each one is sniffed."""
+        paths = [p for p in paths if p]
+        if not paths:
+            return
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=min(16, (os.cpu_count() or 4)))
+        self._auto_chart = len(paths) <= AUTO_CHART and len(self.windows) < AUTO_CHART
+        self._futures += [(p, self._pool.submit(Feed, p)) for p in paths]
+        self.loader.start(16)
+        self._update_status()
+
+    def _drain(self):
+        """Attach whatever finished loading since the last frame."""
+        # attach in slices: 500 at once is a visible hitch, 8 is not
+        done = [(p, f) for p, f in self._futures if f.done()][:8]
+        if done:
+            ready = {id(f) for _, f in done}
+            self._futures = [x for x in self._futures if id(x[1]) not in ready]
+            feeds = []
+            for path, fut in done:
+                try:
+                    feed = fut.result()
+                except Exception as exc:
+                    self._failed.append(f"{os.path.basename(path)}: {exc}")
+                    continue
+                # ponytail: in synced mode a late file is scanned to the clock here,
+                # on this thread; move the scan into the worker if it ever stalls.
+                self.clock.add(feed)
+                feeds.append(feed)
+            self.wmodel.add(feeds)
+            if self._auto_chart:
+                for feed in feeds:
+                    self.open_chart(feed)
+        if not self._futures:
+            self.loader.stop()
+            if self._auto_chart and self.windows:
+                self.mdi.tileSubWindows()
+            elif self.wmodel.feeds and not self.windows:
+                self.show_wall(True)   # too many to chart: show them all at once
+            if self._failed:
+                QtWidgets.QMessageBox.warning(self, "Could not load",
+                                              chr(10).join(self._failed[:20]))
+                self._failed = []
+        self._update_status()
+
+    def open_chart(self, feed):
+        for w in self.windows:
+            if w.feed is feed:
+                self.mdi.setActiveSubWindow(w.parentWidget())
+                return
+        w = MarketWindow(feed, self.close_window)
+        sub = self.mdi.addSubWindow(w)
+        sub.setWindowIcon(blank_icon())      # else Qt draws its own logo here
+        sub.resize(760, 420)
+        sub.show()
+        self.windows.append(w)
+        w.refresh(force=True)
+        self._update_status()
+
+    @property
+    def on_wall(self):
+        return self.stack.currentWidget() is self.wall_host
+
+    def show_wall(self, on):
+        self.stack.setCurrentWidget(self.wall_host if on else self.mdi)
+        self.a_wall.setText("Charts" if on else "Wall")
+        self.wall.update()
+
+    def toggle_wall(self):
+        self.show_wall(not self.on_wall)
+
+    def _pick_from_wall(self, feed):
+        self.show_wall(False)
+        self.open_chart(feed)
+
+    def chart_all(self):
+        """Chart every market. Opened a few per tick so the window stays alive."""
+        have = {id(w.feed) for w in self.windows}
+        self._to_chart = [f for f in self.wmodel.feeds if id(f) not in have]
+        if self._to_chart:
+            self.charter.start(0)
+
+    def _chart_some(self):
+        for feed in self._to_chart[:8]:
+            self.open_chart(feed)
+        del self._to_chart[:8]
+        if not self._to_chart:
+            self.charter.stop()
+            self.mdi.tileSubWindows()
+        self._update_status()
+
+    def close_window(self, w):
+        """Closing a chart hides the market, it does not unload it."""
+        if w in self.windows:
+            self.windows.remove(w)
+        self._update_status()
+
+    def clear_all(self):
+        self.mdi.closeAllSubWindows()
+        for feed in list(self.wmodel.feeds):
+            self.clock.remove(feed)
+        self.wmodel.clear()
+        self._update_status()
+
+    # -- replay --------------------------------------------------------------
+    def _set_mode(self, text):
+        self.clock.set_mode(text.lower())
+        for w in self.windows:
+            w.refresh(force=True)
+        self.statusBar().showMessage(f"clock mode: {text.lower()} - replay restarted", 4000)
+        self._update_status()
+
+    def _set_speed(self, v):
+        # squared, so the top of the slider is 100,000 events/s and not 1,000:
+        # linear made "100x" crawl on a tick file of any real size
+        self.clock.speed = float(v) ** 2
+        self.speed_label.setText(f"{v}x")
+
+    def toggle(self):
+        # markets, not chart windows: a market with no chart open still replays
+        if not self.clock.feeds:
+            self.pick_files()
+            return
+        if self.clock.done:
+            self.restart()
+        self.playing = not self.playing
+        self.a_play.setText("Pause" if self.playing else "Play")
+
+    def step_once(self):
+        self.playing = False
+        self.a_play.setText("Play")
+        self.clock.step()
+        for w in self.windows:
+            w.refresh()
+        self._update_status()
+
+    def restart(self):
+        self.clock.restart()
+        for w in self.windows:
+            w.refresh(force=True)
+        self._update_status()
+
+    def _frame(self):
+        now = time.perf_counter()
+        dt_real = max(1e-6, now - self._last_frame)
+        self._last_frame = now
+        if not self.playing or not self.clock.feeds:
+            return
+        slot = 1.0 / FPS
+        t0 = time.perf_counter()
+        n = self.clock.step(max(1, min(self.clock.want(),
+                                       self._events // max(1, len(self.clock.feeds)))))
+        step = time.perf_counter() - t0
+        # Hold the data step to ~40% of the frame and leave the rest for drawing.
+        # Without this, "100x" on 500 markets asks for more events than any
+        # machine can move in 33 ms and every frame runs long.
+        if step > slot * STEP_SHARE:
+            self._events = max(64, int(self._events * 0.6))
+        elif step < slot * STEP_SHARE * 0.7:
+            self._events = min(4_000_000, int(self._events * 1.12) + 64)
+        self._eps = 0.8 * self._eps + 0.2 * (n / dt_real)
+        # everything in the last frame that was not the data step: Qt does the
+        # actual rasterising after refresh() returns, so it cannot be timed directly
+        self._paint_round(max(0.0, dt_real - self._step))
+        self._step = step
+        if self.clock.done:
+            self.playing = False
+            self.a_play.setText("Play")
+        if self.on_wall:
+            self.wall.ask()
+        if now >= self._watch_due:
+            self._watch_due = now + 1.0 / WATCH_HZ
+            top = self.watch.rowAt(0)
+            bot = self.watch.rowAt(self.watch.viewport().height() - 1)
+            self.wmodel.tick(max(0, top), None if bot < 0 else bot + 1)
+            self._update_status()
+
+    def _paint_round(self, painted):
+        """Repaint a slice of the charts each frame, as many as the frame can afford.
+
+        Charts that are minimised, scrolled out of the MDI view or behind another
+        window are skipped entirely.  How many of the rest get repainted is set by
+        how much of the last frame went on anything but the data step, so a busy
+        data step cannot starve the charts and slow painting cannot starve the data.
+        """
+        # visibleRegion() is exact about occlusion but walks every sibling window,
+        # so it costs O(windows^2) a frame -- 389 ms at 50 charts.  A geometry
+        # test is O(1) and wrong only for a chart fully hidden behind another.
+        area = self.mdi.viewport().rect()
+        live = [w for w in self.windows
+                if (sub := w.parentWidget()) is not None and not sub.isMinimized()
+                and sub.isVisible() and area.intersects(sub.geometry())]
+        k = len(live)
+        if not k:
+            return
+        if painted > PAINT_SHARE / FPS:
+            self._per_frame, self._ontime = max(1, self._per_frame - 1), 0
+        elif self._per_frame < k:
+            self._ontime += 1
+            if self._ontime >= 2:
+                self._per_frame, self._ontime = self._per_frame + 1, 0
+        take = min(k, self._per_frame)
+        for j in range(take):
+            live[(self._cursor + j) % k].refresh()
+        self._cursor = (self._cursor + take) % k
+
+    def _say(self, label, text):
+        """setText repaints even when the text is identical; ten times a second
+        across a status bar's worth of labels, that is measurable."""
+        if self._said.get(label) != text:
+            self._said[label] = text
+            label.setText(text)
+
+    def _update_status(self):
+        if self._futures:
+            n = len(self.wmodel.feeds)
+            self._say(self.sim, f"LOADING   {n} of {n + len(self._futures)} markets ready")
+            self._say(self.stats, "")
+            return
+        if self._to_chart:
+            self._say(self.sim, f"OPENING CHARTS   {len(self.windows)} done, "
+                             f"{len(self._to_chart)} to go")
+            return
+        if not self.wmodel.feeds:
+            self._say(self.sim, "no data loaded  -  Ctrl+O to open CSV / Parquet / Feather / JSON / Excel")
+            self._say(self.stats, "")
+            return
+        state = "DONE" if self.clock.done else ("PLAYING" if self.playing else "PAUSED")
+        label = "sim time" if self.clock.mode == "synced" else "latest"
+        self._say(self.sim, f"{state:>7}   {label}  {fmt_time(self.clock.t)}   [{self.clock.mode}]")
+        self._say(self.stats, f"{len(self.wmodel.feeds)} markets / {len(self.windows)} charts   "
+                           f"{self.clock.events:,} events   {self._eps:,.0f} ev/s   "
+                           f"target {BASE_RATE * self.clock.speed:,.0f} ev/s ")
+
+
+STYLE = f"""
+QMainWindow, QWidget {{ background:{BG}; color:{FG};
+                        font-family:"{UI_FONT}"; font-size:12px; }}
+QMdiArea {{ background:{CANVAS}; }}
+QMdiSubWindow {{ background:{BG}; border:1px solid {LINE}; }}
+
+QFrame#head {{ background:{PANEL}; border-bottom:1px solid {LINE}; }}
+QLabel#symbol {{ font-family:"{SERIF}"; font-size:15px; color:{FG}; padding-right:2px; }}
+QLabel#badge  {{ font-size:10px; color:{DIM}; border:1px solid {LINE}; border-radius:7px;
+                 padding:1px 7px; background:{BG}; }}
+QLabel#field  {{ color:{DIM}; font-size:11px; }}
+
+QToolBar {{ background:{PANEL}; border:0; border-bottom:1px solid {LINE};
+            padding:6px 8px; spacing:4px; }}
+QToolBar::separator {{ background:{LINE}; width:1px; margin:4px 8px; }}
+QToolButton {{ color:{FG}; padding:5px 11px; border:1px solid transparent; border-radius:6px; }}
+QToolButton:hover {{ background:{BG}; border-color:{LINE}; }}
+QToolButton:pressed {{ background:{GRID}; }}
+QToolButton[primary="true"] {{ background:{ACCENT}; color:{ON_ACCENT}; border-color:{ACCENT}; }}
+QToolButton[primary="true"]:hover {{ background:{ACCENT_HI}; border-color:{ACCENT_HI}; }}
+
+QComboBox {{ background:{BG}; color:{FG}; border:1px solid {LINE}; border-radius:6px;
+             padding:3px 8px; min-width:76px; }}
+QComboBox:hover {{ border-color:{DIM}; }}
+QComboBox::drop-down {{ border:0; width:16px; }}
+QComboBox QAbstractItemView {{ background:{BG}; color:{FG}; border:1px solid {LINE};
+                               padding:3px; selection-background-color:{GRID};
+                               selection-color:{FG}; outline:0; }}
+QComboBox:disabled {{ color:{DIM}; background:{PANEL}; }}
+
+QCheckBox {{ color:{FG}; spacing:6px; }}
+
+QStatusBar {{ background:{PANEL}; color:{DIM}; border-top:1px solid {LINE}; }}
+QStatusBar::item {{ border:0; }}
+
+QSlider::groove:horizontal {{ height:4px; background:{GRID}; border-radius:2px; }}
+QSlider::handle:horizontal {{ width:13px; margin:-6px 0; background:{BG};
+                              border:1px solid {ACCENT}; border-radius:7px; }}
+QSlider::handle:horizontal:hover {{ background:{ACCENT}; }}
+QSlider::sub-page:horizontal {{ background:{ACCENT}; border-radius:2px; }}
+
+QLabel {{ color:{FG}; }}
+QToolTip {{ background:{PANEL}; color:{FG}; border:1px solid {LINE}; padding:4px 6px; }}
+QMessageBox {{ background:{BG}; }}
+"""
+
+
+def style_app(app):
+    """Font and palette; Fusion paints checkmarks and MDI title bars from these."""
+    app.setStyle("Fusion")
+    app.setFont(QtGui.QFont(UI_FONT, 9))
+    pal = app.palette()
+    P = QtGui.QPalette
+    for role, colour in ((P.Window, BG), (P.WindowText, FG), (P.Base, BG),
+                         (P.AlternateBase, PANEL), (P.Text, FG), (P.Button, PANEL),
+                         (P.ButtonText, FG), (P.Highlight, ACCENT),
+                         (P.HighlightedText, ON_ACCENT), (P.ToolTipBase, PANEL),
+                         (P.ToolTipText, FG), (P.PlaceholderText, DIM)):
+        pal.setColor(role, QtGui.QColor(colour))
+    pal.setColor(P.Disabled, P.Text, QtGui.QColor(DIM))
+    pal.setColor(P.Disabled, P.ButtonText, QtGui.QColor(DIM))
+    app.setPalette(pal)
+
+
+def detach_console():
+    """Double-clicked from a shortcut? Then the console window that Windows just
+    opened is ours alone, and an app should not show one -- close it. Started from
+    a shell, that shell is attached too, so keep the console and keep printing.
+
+    This is what pythonw.exe would have done, except it isn't always installed.
+    """
+    k = ctypes.windll.kernel32
+    buf = (ctypes.c_uint * 2)()
+    try:
+        if k.GetConsoleProcessList(buf, 2) != 1:
+            return
+    except OSError:
+        return
+    sys.stdout = sys.stderr = open(os.devnull, "w")   # the handles die with it
+    k.FreeConsole()
+
+
+def main():
+    if sys.platform == "win32":
+        detach_console()
+        # without an AppUserModelID the taskbar groups us under python.exe
+        # and shows its icon instead of ours
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MarketReplay")
+    app = QtWidgets.QApplication(sys.argv)
+    if os.path.exists(ICON):
+        app.setWindowIcon(QtGui.QIcon(ICON))
+    style_app(app)
+    win = MainWindow([a for a in sys.argv[1:] if not a.startswith("-")])
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
