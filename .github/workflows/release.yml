@@ -37,17 +37,27 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      # Check out by ref NAME, not by commit id.  This repository stores its
-      # objects as SHA-256, and on a pull_request event the default checkout
-      # fetches the computed merge commit by raw id:
-      #   fatal: couldn't find remote ref 3438dfab...09b3
-      # The server will not serve that id, so the job died before step 3.
-      # A branch or tag name is fetched by name and works.  It also means the
-      # build tests the branch itself rather than a merge preview, which is
-      # what we want here: the question is whether the installer builds.
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.ref || github.ref }}
+      # Not actions/checkout.  It runs `git init`, which makes a SHA-1
+      # repository, and then fetches from this one, which stores SHA-256
+      # objects:
+      #     fatal: mismatched algorithms: client sha1; server sha256
+      # No ref: value helps -- the clash is the object format, not the ref.
+      # git clone learns the algorithm from the server while it connects, so
+      # cloning by hand works where checkout cannot.
+      - name: Clone the repository
+        shell: pwsh
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          $ref = '${{ github.event.pull_request.head.ref || github.ref_name }}'
+          Write-Host "cloning $ref"
+          git clone --depth 1 --branch $ref `
+            "https://x-access-token:$env:TOKEN@github.com/${{ github.repository }}.git" .
+          if ($LASTEXITCODE -ne 0) { Write-Error 'clone failed'; exit 1 }
+          # Do not leave the token sitting in .git/config.
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+          git log --oneline -1
+          git rev-parse --show-toplevel
 
       - uses: actions/setup-python@v5
         with:
@@ -140,5 +150,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload '${{ steps.ver.outputs.tag }}' `
-            (Get-ChildItem installer_out | ForEach-Object { $_.FullName }) --clobber
+            (Get-ChildItem installer_out | ForEach-Object { $_.FullName }) `
+            --repo '${{ github.repository }}' --clobber
           Write-Host 'attached to ${{ steps.ver.outputs.tag }}'
