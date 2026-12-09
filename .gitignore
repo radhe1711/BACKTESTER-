@@ -1,0 +1,81 @@
+# ---------------------------------------------------------------
+# DATA — never commit datasets. This repo must contain code only.
+# ---------------------------------------------------------------
+*.csv
+*.tsv
+*.parquet
+*.pq
+*.feather
+*.arrow
+*.h5
+*.hdf5
+*.pkl
+*.pickle
+*.npy
+*.npz
+*.db
+*.sqlite
+*.sqlite3
+*.xlsx
+*.xls
+*.zip
+*.gz
+*.tar
+*.7z
+
+data/
+datasets/
+raw/
+cache/
+.cache/
+.bt_cache/
+results/
+output/
+outputs/
+logs/
+*.log
+
+# ---------------------------------------------------------------
+# SECRETS — broker keys, API tokens, configs
+# ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+secrets.*
+credentials.*
+config.local.*
+*.key
+*.pem
+*.p12
+
+# ---------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+venv/
+.venv/
+env/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.coverage
+htmlcov/
+
+# ---------------------------------------------------------------
+# Editors / OS
+# ---------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
