@@ -65,21 +65,66 @@ class Feed:
         return f"<Feed {self.name} {self.kind} {self.i:,}/{self.n:,}>"
 
     # -- derived bars --------------------------------------------------------
+    def _bar_starts(self, ts):
+        """Index of the first tick of every non-empty bar.
+
+        set_tf runs this on the GUI thread, so it is what the window waits for
+        when somebody changes the timeframe.  The bar edges are known in
+        advance and ts is sorted, so binary-search the edges instead of
+        passing over every tick: O(bars log n), and nothing tick-sized is
+        allocated.  Measured on 3 M ticks, against the full pass:
+
+            1m   28.0 ms -> 1.87 ms      peak temporary 48 MB -> 0.8 MB
+            5m   27.4 ms -> 0.64 ms
+            1h   37.0 ms -> 0.03 ms
+
+        Only when there are few enough bars, though.  The search costs
+        nb*log2(n) against the full pass's n, so a short timeframe loses: at 1s
+        on this file it took 111 ms against the full pass's 26 ms.  Measured,
+        the crossover sits between nb/n = 0.027 (7.9 ms against 17.3) and
+        0.080 (40.3 against 25.1), and n/log2(n) falls inside that gap -- so
+        the textbook comparison is the switch, with bit_length as log2.
+        Seconds-long bars take the full pass, a minute and up take the search.
+        """
+        n = ts.size
+        if n == 0:
+            return np.zeros(0, dtype="int64")
+        b0 = int(np.floor(ts[0] / self.tf))
+        nb = int(np.floor(ts[-1] / self.tf)) - b0 + 1
+        if nb <= 0 or nb * n.bit_length() >= n:
+            bucket = np.floor(ts / self.tf)
+            # != on neighbours costs one byte a tick; np.diff on the same
+            # column cost eight, and only the sign of the change is wanted
+            return np.concatenate(([0], np.flatnonzero(bucket[1:] != bucket[:-1]) + 1))
+        edges = (b0 + np.arange(nb, dtype="int64")) * self.tf
+        idx = np.searchsorted(ts, edges, side="left")
+        ext = np.empty(nb + 1, dtype=idx.dtype)
+        ext[:-1], ext[-1] = idx, n
+        return ext[:-1][ext[:-1] < ext[1:]]          # drop the empty buckets
+
     def _build_bars(self):
         """Bucket the whole tick file into bars once; replay then just slices."""
         if self.kind != "tick":
             return
         ts, p = np.asarray(self.ts), np.asarray(self.c["price"])
-        bucket = np.floor(ts / self.tf) * self.tf
-        s = np.concatenate(([0], np.flatnonzero(np.diff(bucket)) + 1))
-        e = np.append(s[1:], ts.size) - 1
+        s = self._starts = self._bar_starts(ts)
+        if not s.size:
+            self._bars = {k: np.empty(0) for k in BAR_KEYS}
+            return
+        e = np.empty(s.size, dtype="int64")
+        e[:-1], e[-1] = s[1:] - 1, ts.size - 1
         v = self.c.get("vol")
-        self._starts = s
-        self._bars = {"ts": bucket[s], "open": p[s],
+        if v is None:
+            vol = np.zeros(s.size)
+        else:
+            v = np.asarray(v)
+            # nan_to_num copies the whole column, eight bytes a tick.  Most
+            # files have no gap in volume, so test first and copy only if one
+            # is there: one pass and one byte a tick in the usual case.
+            vol = np.add.reduceat(v if not np.isnan(v).any() else np.nan_to_num(v), s)
+        self._bars = {"ts": np.floor(ts[s] / self.tf) * self.tf, "open": p[s],
                       "high": np.fmax.reduceat(p, s), "low": np.fmin.reduceat(p, s),
-                      "close": p[e],
-                      "vol": (np.add.reduceat(np.nan_to_num(np.asarray(v)), s)
-                              if v is not None else np.zeros(s.size))}
+                      "close": p[e], "vol": vol}
 
     def _bar_count(self):
         if self.kind != "tick":
