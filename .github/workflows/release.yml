@@ -11,6 +11,22 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: >-
+          Attach the installer to this existing release tag, e.g. v0.1.0.
+          Leave it empty to only build and keep the files on the run.
+        required: false
+        default: ''
+  # Also build on a pull request that changes how the installer is built, so a
+  # fault is found here and not on a release page with no .exe attached to it.
+  # Only these paths, because a Windows build takes about 20 minutes.
+  pull_request:
+    paths:
+      - 'MarketReplay.spec'
+      - 'installer/**'
+      - '.github/workflows/release.yml'
+      - 'requirements.txt'
 
 permissions:
   contents: write          # needed to attach the installer to the release
@@ -21,7 +37,27 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      # Not actions/checkout.  It runs `git init`, which makes a SHA-1
+      # repository, and then fetches from this one, which stores SHA-256
+      # objects:
+      #     fatal: mismatched algorithms: client sha1; server sha256
+      # No ref: value helps -- the clash is the object format, not the ref.
+      # git clone learns the algorithm from the server while it connects, so
+      # cloning by hand works where checkout cannot.
+      - name: Clone the repository
+        shell: pwsh
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          $ref = '${{ github.event.pull_request.head.ref || github.ref_name }}'
+          Write-Host "cloning $ref"
+          git clone --depth 1 --branch $ref `
+            "https://x-access-token:$env:TOKEN@github.com/${{ github.repository }}.git" .
+          if ($LASTEXITCODE -ne 0) { Write-Error 'clone failed'; exit 1 }
+          # Do not leave the token sitting in .git/config.
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+          git log --oneline -1
+          git rev-parse --show-toplevel
 
       - uses: actions/setup-python@v5
         with:
@@ -32,8 +68,15 @@ jobs:
         id: ver
         shell: pwsh
         run: |
+          $tag = ''
           if ($env:GITHUB_EVENT_NAME -eq 'release') {
-            $v = '${{ github.event.release.tag_name }}' -replace '^v', ''
+            $tag = '${{ github.event.release.tag_name }}'
+          } elseif ('${{ inputs.tag }}') {
+            $tag = '${{ inputs.tag }}'
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if ($tag) {
+            $v = $tag -replace '^v', ''
           } else {
             $v = (Select-String -Path app.py -Pattern '^__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           }
@@ -96,11 +139,17 @@ jobs:
           path: installer_out/*
           retention-days: 14
 
+      # A release published before this workflow reached the default branch
+      # never triggered it, so its page has no installer on it.  Running the
+      # workflow by hand with that tag fills it in; without a tag the files
+      # only stay on the run.
       - name: Attach them to the release
-        if: github.event_name == 'release'
+        if: steps.ver.outputs.tag != ''
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload '${{ github.event.release.tag_name }}' `
-            (Get-ChildItem installer_out | ForEach-Object { $_.FullName }) --clobber
+          gh release upload '${{ steps.ver.outputs.tag }}' `
+            (Get-ChildItem installer_out | ForEach-Object { $_.FullName }) `
+            --repo '${{ github.repository }}' --clobber
+          Write-Host 'attached to ${{ steps.ver.outputs.tag }}'
