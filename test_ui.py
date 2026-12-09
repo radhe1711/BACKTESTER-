@@ -177,4 +177,71 @@ assert len(ci._batches) == 4, "up and down should be four batches"
 print("  candles batched into 4 polylines")
 
 print(f"  retimeframe {n1} -> {n5} bars")
+
+# indicators: on one chart, then on every chart
+mw = w.windows[0]
+assert not mw.osc.isVisible(), "indicator pane should start hidden"
+
+mw.set_indicators([("SMA", 20)])
+qa.processEvents()
+assert not mw.osc.isVisible(), "a price overlay must not open the indicator pane"
+sma = mw._ind_curves["SMA 20"][0].getData()[1]
+assert sma is not None and np.isfinite(sma).any(), "SMA drew nothing"
+
+mw.set_indicators([("SMA", 20), ("RSI", 14), ("Rate of Change %", 7)])
+qa.processEvents()
+assert mw.osc.isVisible(), "an oscillator must open the indicator pane"
+assert not mw.chart.getPlotItem().getAxis("bottom").style["showValues"], \
+    "two time axes would be drawn"
+rsi = mw._ind_curves["RSI 14"][0].getData()[1]
+rsi = rsi[np.isfinite(rsi)]
+assert rsi.size and 0 <= rsi.min() and rsi.max() <= 100, "RSI out of range on the chart"
+assert mw._ind_curves["RSI 14"][1] is mw.osc_pi, "RSI landed on the price pane"
+assert mw._ind_curves["SMA 20"][1] is mw.chart.getPlotItem(), "SMA left the price pane"
+print(f"  {len(mw._ind_curves)} indicator curves, oscillators in their own pane")
+
+mw.set_indicators([])
+qa.processEvents()
+assert not mw.osc.isVisible(), "pane should hide again when the last one goes"
+
+w.indicators = [("EMA", 50)]
+for win in w.windows:
+    win.set_indicators(w.indicators)
+qa.processEvents()
+assert all("EMA 50" in win._ind_curves for win in w.windows), "apply-to-all missed a chart"
+print(f"  apply to all reached {len(w.windows)} charts")
+
+before = len(w.windows)
+w.open_chart(w.wmodel.feeds[-1])
+qa.processEvents()
+if len(w.windows) > before:
+    assert "EMA 50" in w.windows[-1]._ind_curves, "a new chart missed the shared indicators"
+    print("  a newly opened chart inherited them")
+
+# the throttle: indicators must not recompute on every frame, and a changed
+# bar window must force them to anyway
+mw.set_indicators([("SMA", 20)])
+qa.processEvents()
+calls = []
+real = A.ta.compute
+A.ta.compute = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+try:
+    for _ in range(50):
+        mw.refresh(force=True)
+    throttled = len(calls)
+    assert throttled <= 3, f"indicators recomputed {throttled} times in 50 frames"
+    mw._ind_key = None                       # what a new bar does
+    mw.refresh(force=True)
+    assert len(calls) > throttled, "a new bar window must force a recompute"
+finally:
+    A.ta.compute = real
+print(f"  throttle: {throttled} recomputes in 50 frames, new bars still force one")
+
+# quotes view has no bars to compute from, and must not raise
+if mw.feed.kind == "tick":
+    mw.set_indicators([("RSI", 14)])
+    mw.view.setCurrentText("Quotes"); qa.processEvents(); mw.refresh(force=True)
+    mw.view.setCurrentText("Candles"); qa.processEvents(); mw.refresh(force=True)
+    print("  switching to Quotes and back is clean")
+
 print(chr(10) + "all checks passed")
