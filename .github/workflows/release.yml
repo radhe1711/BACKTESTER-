@@ -76,11 +76,27 @@ jobs:
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           if ($tag) {
+            # Check the release exists before building anything.  A tag that is
+            # a character out -- v.0.1.0 for v0.1.0 -- used to build for five
+            # minutes and then stop on "release not found" at the last step,
+            # with a MarketReplay-Setup-.0.1.0.exe to show for it.  Fail here
+            # instead, and say which tags do exist.
+            $env:GH_TOKEN = '${{ github.token }}'
+            gh release view $tag --repo '${{ github.repository }}' *> $null
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::no release is tagged $tag"
+              Write-Host 'Releases that do exist:'
+              gh release list --repo '${{ github.repository }}' --limit 20
+              exit 1
+            }
             $v = $tag -replace '^v', ''
           } else {
             $v = (Select-String -Path app.py -Pattern '^__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           }
-          if (-not $v) { Write-Error 'could not work out a version'; exit 1 }
+          if ($v -notmatch '^\d+(\.\d+)*([-+].+)?$') {
+            Write-Error "version '$v' does not look like a version number"
+            exit 1
+          }
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "building version $v"
 
