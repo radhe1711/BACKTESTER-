@@ -186,7 +186,8 @@ class Feed:
             whole history   18.74 ms a frame, 118 MB copied
             240 bars drawn   0.01 ms a frame
 
-        against a 6.94 ms budget at 144 fps -- so one chart on a long tick file
+        against a 6.94 ms budget on a 144 Hz screen -- so one chart on a long
+        tick file
         could not hold a frame, whatever else was switched off.  Callers pass
         the first bar they need; `bar_count` gives the total they used to read
         off the result.  Only tick files paid it: a bar file's view is a slice

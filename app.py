@@ -10,6 +10,7 @@ import ctypes
 import datetime as dt
 from concurrent.futures import ThreadPoolExecutor
 import functools
+import json
 import os
 import sys
 import time
@@ -27,7 +28,7 @@ import indicators as ta
 
 __version__ = "0.2.0"
 
-FPS = int(os.environ.get("MARKET_REPLAY_FPS", "144"))   # frames and clock steps/s
+FPS = int(os.environ.get("MARKET_REPLAY_FPS", "0"))     # 0 asks the screen
 WATCH_HZ = int(os.environ.get("MARKET_REPLAY_WATCH_HZ", "5"))  # readable, not smooth
 IND_HZ = int(os.environ.get("MARKET_REPLAY_IND_HZ", "10"))     # indicators move slowly
 AUTO_CHART = 8    # open this many files as charts; past that, watch list only
@@ -236,6 +237,21 @@ class TimeAxis(pg.AxisItem):
             else:
                 out.append("")
         return out
+
+
+def screen_fps(default=60.0):
+    """Frames a second the screen can actually show.
+
+    The loop used to run at a hardcoded 144, which on a 60 Hz panel is two and
+    a half frames of data stepping and chart painting per frame anybody sees.
+    It did not even match itself: the timer got int(1000 / 144) = 6 ms, which
+    is 166 Hz, while the budget that decides how much work a frame may do was
+    computed from 144.  Ask the screen and use one number for both.
+    """
+    scr = QtGui.QGuiApplication.primaryScreen()
+    rate = float(scr.refreshRate()) if scr is not None else 0.0
+    # Drivers under a virtual display report 0, or occasionally nonsense.
+    return rate if 24.0 <= rate <= 480.0 else default
 
 
 def style_plot(chart):
@@ -566,7 +582,7 @@ class MarketWindow(QtWidgets.QWidget):
 
         # Indicators are the dearest thing on the chart: measured on this
         # machine, seven of them cost 2.8 ms a frame and all twenty cost 10.6,
-        # against a 6.9 ms budget at 144 fps.  They also barely move between
+        # against a 6.9 ms budget on a 144 Hz screen.  They also barely move
         # frames, so recompute them at IND_HZ instead.
         # Skipping is only safe while the bar window is unchanged -- then x is
         # identical too, and the curves still line up with the candles.  A new
@@ -752,7 +768,8 @@ class WallMixin:
     def ask(self):
         """Request a repaint, but never queue one on top of a paint still due.
 
-        At 144 Hz an update() every frame can out-run the paint it asked for,
+        On a fast screen an update() every frame can out-run the paint it
+        asked for,
         and Qt then serves timers ahead of the paint queue until nothing is
         drawn at all -- measured: 0 repaints a second.
         """
@@ -1159,7 +1176,12 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__()
         self.setWindowTitle(f"Market Replay {__version__}")
         self.resize(1480, 900)
-        self.clock = Clock(fps=FPS)
+        # One rate for the timer, the clock and the frame budget.  Rounding to
+        # whole milliseconds is what the Qt timer takes, so take the rounded
+        # rate back rather than budgeting against one the timer cannot keep.
+        self.interval = max(1, int(round(1000.0 / (FPS or screen_fps()))))
+        self.fps = 1000.0 / self.interval
+        self.clock = Clock(fps=self.fps)
         self.windows: list[MarketWindow] = []
         self.indicators = []        # applied to every chart, and to new ones
         self.playing = False
@@ -1173,6 +1195,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._pool = None
         self._futures = []
+        self._restore = None        # workspace waiting for its files to load
         self._failed = []
         self._auto_chart = True
         self._watch_due = 0.0
@@ -1202,7 +1225,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer(self)
         self.timer.setTimerType(QtCore.Qt.PreciseTimer)
         self.timer.timeout.connect(self._frame)
-        self.timer.start(int(1000 / FPS))
+        self.timer.start(self.interval)
 
         if paths:
             self.load(list(paths))
@@ -1257,6 +1280,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return a
 
         act("Open Data...", self.pick_files, "Ctrl+O", "Add one or more data files (works while running)")
+        act("Open Workspace...", self.open_workspace, "Ctrl+Shift+O",
+            "Reopen a saved set of files, charts and indicators")
+        act("Save Workspace...", self.save_workspace, "Ctrl+S",
+            "Save the open files, their charts and the indicators")
         tb.addSeparator()
         self.a_play = act("Play", self.toggle, "Space", "Start / pause the replay")
         tb.widgetForAction(self.a_play).setProperty("primary", True)
@@ -1366,10 +1393,126 @@ class MainWindow(QtWidgets.QMainWindow):
         if paths:
             self.load(paths)
 
+    # -- workspaces ----------------------------------------------------------
+    # A session is a set of files, a chart each with its own timeframe and
+    # indicators, and a replay speed.  Rebuilding that by hand every morning is
+    # the thing people stop bothering with, so write it to a file.
+
+    WS_FILTER = "Market Replay workspace (*.mrw);;All files (*)"
+
+    def save_workspace(self):
+        """Write the open files, their charts and the indicators to one file."""
+        if not self.wmodel.feeds:
+            QtWidgets.QMessageBox.information(
+                self, "Save workspace", "Open some data first.")
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save workspace",
+            os.path.join(os.path.expanduser("~"), "workspace.mrw"), self.WS_FILTER)
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += ".mrw"
+        ws = {
+            "version": 1,
+            "files": [f.path for f in self.wmodel.feeds],
+            "indicators": [list(x) for x in self.indicators],
+            "speed": self.speed.value(),
+            "mode": self.mode.currentText(),
+            "wall": self.on_wall,
+            "charts": [{"path": w.feed.path,
+                        "tf": TIMEFRAMES[w.tf.currentIndex()][1],
+                        "view": w.view.currentText(),
+                        "follow": w.follow.isChecked(),
+                        "indicators": [list(x) for x in w.inds]}
+                       for w in self.windows],
+        }
+        try:
+            with open(path, "w") as fh:
+                json.dump(ws, fh, indent=1)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(self, "Save workspace", str(exc))
+            return
+        self.statusBar().showMessage(
+            f"Workspace saved: {len(ws['files'])} files, {len(ws['charts'])} charts", 4000)
+
+    def open_workspace(self, path=None):
+        """Reopen a saved workspace.  Files that have moved are reported, not fatal."""
+        if not path:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, "Open workspace", os.path.expanduser("~"), self.WS_FILTER)
+        if not path:
+            return
+        try:
+            with open(path) as fh:
+                ws = json.load(fh)
+            if not isinstance(ws, dict):
+                raise ValueError("not a workspace file")
+            files = [p for p in ws.get("files", []) if isinstance(p, str)]
+        except (OSError, ValueError) as exc:
+            QtWidgets.QMessageBox.warning(self, "Open workspace", str(exc))
+            return
+        gone = [p for p in files if not os.path.exists(p)]
+        files = [p for p in files if os.path.exists(p)]
+        if not files:
+            QtWidgets.QMessageBox.warning(
+                self, "Open workspace", "None of this workspace's files are still there.")
+            return
+        self.mdi.closeAllSubWindows()
+        self.indicators = [tuple(x) for x in ws.get("indicators", []) if len(x) == 2]
+        self.speed.setValue(max(1, min(100, int(ws.get("speed", 1) or 1))))
+        if ws.get("mode") in [self.mode.itemText(i) for i in range(self.mode.count())]:
+            self.mode.setCurrentText(ws["mode"])
+        self._restore = ws
+        if gone:
+            self._failed += [f"{os.path.basename(p)}: no longer at {p}" for p in gone]
+        self.load(files)
+        if not self._futures:        # every file was already open
+            self._finish_workspace()
+
+    def _finish_workspace(self):
+        """Put the charts back once their feeds exist."""
+        ws, self._restore = self._restore, None
+        if ws is None:
+            return
+        by_path = {os.path.abspath(f.path): f for f in self.wmodel.feeds}
+        opened = 0
+        for spec in ws.get("charts", []):
+            feed = by_path.get(os.path.abspath(str(spec.get("path", ""))))
+            if feed is None:
+                continue
+            win = self.open_chart(feed)
+            if win is None:
+                continue
+            opened += 1
+            tf = spec.get("tf")
+            names = [n for n, sec in TIMEFRAMES if sec == tf]
+            if names:
+                win.tf.setCurrentText(names[0])
+            if spec.get("view") in (win.view.itemText(i) for i in range(win.view.count())):
+                win.view.setCurrentText(spec["view"])
+            win.follow.setChecked(bool(spec.get("follow", True)))
+            win._changed()
+            inds = [tuple(x) for x in spec.get("indicators", []) if len(x) == 2]
+            win.set_indicators(inds or self.indicators)
+        if opened:
+            self.mdi.tileSubWindows()
+        elif ws.get("wall"):
+            self.show_wall(True)
+        self.statusBar().showMessage(
+            f"Workspace restored: {len(by_path)} files, {opened} charts", 4000)
+        self._update_status()
+
     def load(self, paths):
         """Hand the files to a thread pool; rows appear as each one is sniffed."""
-        paths = [p for p in paths if p]
+        # A file already open would otherwise get a second watch row and a
+        # second cursor over the same cache -- and reopening a workspace is a
+        # normal thing to do twice.
+        here = {os.path.abspath(f.path) for f in self.wmodel.feeds}
+        here |= {os.path.abspath(p) for p, _ in self._futures}
+        paths = [p for p in paths if p and os.path.abspath(p) not in here]
         if not paths:
+            self._update_status()
             return
         if self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=min(16, (os.cpu_count() or 4)))
@@ -1402,7 +1545,9 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.open_chart(feed)
         if not self._futures:
             self.loader.stop()
-            if self._auto_chart and self.windows:
+            if self._restore is not None:
+                self._finish_workspace()
+            elif self._auto_chart and self.windows:
                 self.mdi.tileSubWindows()
             elif self.wmodel.feeds and not self.windows:
                 self.show_wall(True)   # too many to chart: show them all at once
@@ -1416,7 +1561,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for w in self.windows:
             if w.feed is feed:
                 self.mdi.setActiveSubWindow(w.parentWidget())
-                return
+                return w
         w = MarketWindow(feed, self.close_window)
         sub = self.mdi.addSubWindow(w)
         sub.setWindowIcon(blank_icon())      # else Qt draws its own logo here
@@ -1427,6 +1572,7 @@ class MainWindow(QtWidgets.QMainWindow):
             w.set_indicators(self.indicators)
         w.refresh(force=True)
         self._update_status()
+        return w
 
     def edit_all_indicators(self):
         picked = IndicatorDialog.pick(self, self.indicators, "Indicators -- every chart")
@@ -1525,7 +1671,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._last_frame = now
         if not self.playing or not self.clock.feeds:
             return
-        slot = 1.0 / FPS
+        slot = 1.0 / self.fps
         t0 = time.perf_counter()
         n = self.clock.step(max(1, min(self.clock.want(),
                                        self._events // max(1, len(self.clock.feeds)))))
@@ -1572,7 +1718,7 @@ class MainWindow(QtWidgets.QMainWindow):
         k = len(live)
         if not k:
             return
-        if painted > PAINT_SHARE / FPS:
+        if painted > PAINT_SHARE / self.fps:
             self._per_frame, self._ontime = max(1, self._per_frame - 1), 0
         elif self._per_frame < k:
             self._ontime += 1
