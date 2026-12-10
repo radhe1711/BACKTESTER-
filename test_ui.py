@@ -244,4 +244,36 @@ if mw.feed.kind == "tick":
     mw.view.setCurrentText("Candles"); qa.processEvents(); mw.refresh(force=True)
     print("  switching to Quotes and back is clean")
 
+# the drawn window, not the whole file -- and the axis must still read right
+tickw = next((x for x in w.windows if x.feed.kind == "tick"), None)
+if tickw is not None:
+    tickw.feed.i = tickw.feed.n
+    tickw.set_indicators([("SMA", 20), ("RSI", 14)])
+    tickw.view.setCurrentText("Candles")
+    tickw.follow.setChecked(True); tickw._changed(); qa.processEvents()
+    at = [320, 400, 480]
+    want = tickw.axis.tickStrings(at, 1, 1)
+    assert any(want), "no time labels while following"
+
+    # Follow off: the window comes off the viewbox, so the axis is a slice and
+    # carries an offset.  Same x must still name the same minute.
+    tickw.follow.setChecked(False); tickw._changed()
+    tickw.chart.getPlotItem().getViewBox().setXRange(300, 520, padding=0)
+    for _ in range(4):
+        qa.processEvents()
+    got = tickw.axis.tickStrings(at, 1, 1)
+    assert got == want, f"panned axis disagrees: {got} vs {want}"
+
+    # and it must really be a window, not the file
+    total = tickw.feed.bar_count
+    tickw.set_indicators([])                 # no run-up to widen it
+    tickw.chart.getPlotItem().getViewBox().setXRange(total - 150, total, padding=0)
+    for _ in range(4):
+        qa.processEvents()
+    tickw._dirty = True; tickw.refresh()
+    assert tickw.axis.ts.size < total, (
+        f"panned chart still read all {total} bars ({tickw.axis.ts.size})")
+    print(f"  panned window: {tickw.axis.ts.size} of {total} bars, axis labels unchanged")
+    tickw.follow.setChecked(True); tickw._changed(); qa.processEvents()
+
 print(chr(10) + "all checks passed")

@@ -217,19 +217,20 @@ class TimeAxis(pg.AxisItem):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self.ts = np.empty(0)
+        self.i0 = 0          # absolute bar index of ts[0]: x is absolute, ts is a window
 
     def tickStrings(self, values, scale, spacing):
         n = self.ts.size
         if not n:
             return ["" for _ in values]
-        seen = [self.ts[i] for i in (int(round(v)) for v in values)
+        seen = [self.ts[i] for i in (int(round(v)) - self.i0 for v in values)
                 if 0 <= i < n and np.isfinite(self.ts[i])]
         span = float(seen[-1] - seen[0]) if len(seen) > 1 else 0.0
         fmt = ("%Y-%m" if span > 180 * 86400 else "%m-%d" if span > 2 * 86400
                else "%d %H:%M" if span > 3 * 3600 else "%H:%M:%S")
         out = []
         for v in values:
-            i = int(round(v))
+            i = int(round(v)) - self.i0
             if 0 <= i < n and np.isfinite(self.ts[i]):
                 out.append(dt.datetime.fromtimestamp(float(self.ts[i]), dt.timezone.utc).strftime(fmt))
             else:
@@ -340,6 +341,7 @@ class MarketWindow(QtWidgets.QWidget):
         self.on_close = on_close
         self._seen = -1
         self._dirty = True
+        self._in_refresh = False
         self._yr = None
         self._mark_text = None
         mono = QtGui.QFont(MONO, 9)
@@ -401,6 +403,9 @@ class MarketWindow(QtWidgets.QWidget):
         self.axis = TimeAxis(orientation="bottom")
         self.chart = Chart(self.axis)
         pi = style_plot(self.chart)
+        # With Follow off the drawn window is whatever the viewbox shows, so a
+        # pan has to ask for the bars it moved on to.
+        pi.getViewBox().sigRangeChanged.connect(self._range_changed)
         self.candles = CandleItem()
         pi.addItem(self.candles)
         self.curves = {
@@ -481,7 +486,39 @@ class MarketWindow(QtWidgets.QWidget):
             self._ind_curves[label] = hit = (curve, pane)
         return hit[0]
 
-    def _draw_indicators(self, bars, lo, total, x):
+    def _warmup(self):
+        """Extra bars before the drawn window that the indicators need."""
+        return max((ta.WARMUP(n) for _, n in self.inds), default=0)
+
+    def _window(self, total, n_show):
+        """(first, last) index to draw, as a half-open range.
+
+        Following the tape means the newest n_show.  With Follow off the user
+        pans and zooms freely, and the chart used to hand pyqtgraph every bar
+        in the file and let the viewbox clip -- fine at 90k bars, hopeless at
+        the 10M a 1 TB tick file makes.  Read the range off the viewbox
+        instead and draw only that, with a bar either side so a partly visible
+        candle at the edge is still there.
+        """
+        if self.chart.follow:
+            return max(0, total - n_show), total
+        (x0, x1), _ = self.chart.getPlotItem().getViewBox().viewRange()
+        lo = max(0, min(total, int(np.floor(x0)) - 1))
+        return lo, max(lo, min(total, int(np.ceil(x1)) + 2))
+
+    def _range_changed(self, *_):
+        """Panning with Follow off changes which bars are wanted, so redraw.
+
+        Only needed because the window is no longer the whole file; while it
+        was, pyqtgraph could re-render what it already had.  refresh() leaves
+        the viewbox alone with Follow off, so this cannot feed itself.
+        """
+        if self.chart.follow or self._in_refresh:
+            return
+        self._dirty = True
+        self.refresh()
+
+    def _draw_indicators(self, bars, lo, total, x, w0=0):
         if not self.inds or total == 0:
             for curve, _ in self._ind_curves.values():
                 curve.setData(np.empty(0), np.empty(0))
@@ -505,8 +542,10 @@ class MarketWindow(QtWidgets.QWidget):
         for name, n in self.inds:
             # Feed the indicator only what is on screen plus its run-up, so the
             # cost follows the window and not the size of the file.
-            w = max(0, lo - ta.WARMUP(n))
-            sub = {k: np.asarray(bars[k][w:total], dtype="float64")
+            # w0 is the smallest w over every active indicator, so w >= w0
+            # and the window always holds this indicator's run-up.
+            w = max(w0, lo - ta.WARMUP(n))
+            sub = {k: np.asarray(bars[k][w - w0:total - w0], dtype="float64")
                    if k in bars else np.zeros(total - w)
                    for k in ("open", "high", "low", "close", "vol")}
             for label, series in ta.compute(name, sub, n).items():
@@ -530,36 +569,49 @@ class MarketWindow(QtWidgets.QWidget):
         if not force and f.count == self._seen and not self._dirty:
             return
         self._seen, self._dirty = f.count, False
+        self._in_refresh = True
+        try:
+            self._refresh()
+        finally:
+            self._in_refresh = False
+
+    def _refresh(self):
+        f = self.feed
         quotes = f.kind == "tick" and self.view.currentText() == "Quotes"
         n_show = self.chart.view_bars
 
         if quotes:
             t = f.ticks
-            lo = max(0, t.n - n_show) if self.chart.follow else 0
-            x = np.arange(lo, t.n, dtype="float64")
-            self.axis.ts = t.view("ts")
+            lo, hi = self._window(t.n, n_show)
+            x = np.arange(lo, hi, dtype="float64")
+            self.axis.ts, self.axis.i0 = t.view("ts"), 0
             self.candles.set_data(np.empty(0), *[np.empty(0)] * 4)
+            cut = lambda key: t.view(key, lo)[: hi - lo]
             for key in ("bid", "ask"):
-                self.curves[key].setData(x, t.view(key, lo))
-            last = t.view("close", lo)
+                self.curves[key].setData(x, cut(key))
+            last = cut("close")
             self.curves["last"].setData(x, last if np.isfinite(last).any() else np.full(x.size, np.nan))
-            hi_src = [t.view("bid", lo), t.view("ask", lo), last]
+            hi_src = [cut("bid"), cut("ask"), last]
             total = t.n
             self._draw_indicators({}, lo, 0, x)   # indicators need bars, not quotes
         else:
-            b = f.bar_view()
-            total = b["ts"].size
-            lo = max(0, total - n_show) if self.chart.follow else 0
-            x = np.arange(lo, total, dtype="float64")
-            self.axis.ts = b["ts"]
+            total = f.bar_count
+            lo, hi = self._window(total, n_show)
+            # Only the drawn bars and whatever run-up the indicators need.
+            # Asking for the whole history copied six columns a frame.
+            w0 = max(0, lo - self._warmup())
+            b = f.bar_view(w0)
+            hi = min(hi, w0 + b["ts"].size)
+            x = np.arange(lo, hi, dtype="float64")
+            self.axis.ts, self.axis.i0 = b["ts"], w0
             for c in self.curves.values():
                 c.setData(np.empty(0), np.empty(0))
-            o, h, l, cl = (b[k][lo:] for k in ("open", "high", "low", "close"))
+            o, h, l, cl = (b[k][lo - w0:hi - w0] for k in ("open", "high", "low", "close"))
             cols = max(60, self.chart.viewport().width() // 3)    # >=3 px a candle
             self.candles.set_data(*bin_bars(x, o, h, l, cl, cols))
             hi_src = [h, l]
-            self.osc_axis.ts = b["ts"]
-            self._draw_indicators(b, lo, total, x)
+            self.osc_axis.ts, self.osc_axis.i0 = b["ts"], w0
+            self._draw_indicators(b, lo, hi, x, w0)
 
         if self.chart.follow and x.size:
             vb = self.chart.getPlotItem().getViewBox()
@@ -578,7 +630,7 @@ class MarketWindow(QtWidgets.QWidget):
                     self._yr = (lo_y - pad, hi_y + pad)
             # span a fixed n_show bars even before that many exist, or the first
             # few candles are stretched across the whole window
-            left = total - n_show if self.chart.follow else lo
+            left = total - n_show
             vb.setRange(xRange=(left, total + max(1.0, n_show * 0.02)),
                         yRange=self._yr, padding=0)
 

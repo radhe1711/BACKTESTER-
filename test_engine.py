@@ -207,6 +207,86 @@ def test_gaps_are_skipped():
     print(f"  gap skip: 20 steps advanced {(c.t - t0)/86400:.0f} calendar days")
 
 
+def test_base_bars_match_the_tick_path():
+    """The cache's second bars must aggregate to exactly the tick-path bars.
+
+    This is what makes a 1 TB tick file usable: a timeframe change reads the
+    base columns instead of every tick.  The saving is worthless if the bars
+    come out different, so check every timeframe the app offers against the
+    path it replaces, rather than trusting that max-of-maxes is a max.
+    """
+    for fn in ("EURUSD_ticks.csv", "BTCUSD_ticks.csv"):
+        f = Feed(os.path.join(D, fn))
+        assert f._base is not None, f"{fn}: the cache wrote no base bars"
+        assert f._base["ts"].size < f.n, (
+            f"{fn}: base bars ({f._base['ts'].size:,}) must be fewer than ticks ({f.n:,})")
+        for tf in (1, 5, 60, 300, 3600, 86400):
+            f.set_tf(tf)
+            fast = {k: np.array(v) for k, v in f._bars.items()}
+            fast_s = np.array(f._starts)
+            keep, f._base = f._base, None          # force the old tick path
+            try:
+                f.set_tf(tf)
+                slow, slow_s = f._bars, f._starts
+            finally:
+                f._base = keep
+            assert np.array_equal(fast_s, slow_s), f"{fn} {tf}s: first-tick indices differ"
+            for k in BAR_KEYS:
+                a, b = fast[k], np.asarray(slow[k])
+                assert a.shape == b.shape, (fn, tf, k, a.shape, b.shape)
+                assert np.array_equal(a, b, equal_nan=True), (
+                    f"{fn} {tf}s {k}: {int((~np.isclose(a, b, equal_nan=True)).sum())} bars differ")
+        f.set_tf(60)
+        print(f"  {fn:22s} {f.n:>9,} ticks -> {f._base['ts'].size:>8,} base bars "
+              f"({f._base['ts'].size / f.n:.1%}), identical on 6 timeframes")
+
+
+def test_base_bars_survive_a_batch_boundary():
+    """A second split across two read batches must still make one bar.
+
+    The writer holds the open bar back between batches; if it did not, a bar
+    would be emitted twice with half its ticks each.
+    """
+    import loader as L
+    path = os.path.join(D, "EURUSD_ticks.csv")
+    f = Feed(path)
+    bts = f._base["ts"]
+    assert bts.size, "no base bars"
+    assert (np.diff(bts) > 0).all(), "base bar timestamps repeat or go backwards"
+    idx = f._base["i"]
+    assert (np.diff(idx) > 0).all(), "base bar tick indices repeat or go backwards"
+    assert idx[0] == 0, idx[0]
+    # every tick must fall inside the bar whose index range covers it
+    ts = np.asarray(f.ts)
+    which = np.searchsorted(idx, np.arange(ts.size), "right") - 1
+    assert np.array_equal(np.floor(ts / L.BASE_TF) * L.BASE_TF, bts[which]), (
+        "a tick is filed under the wrong second")
+    print(f"  every one of {ts.size:,} ticks sits in the right second bar")
+
+
+def test_bar_view_window_equals_the_whole_history():
+    """bar_view(start) must be exactly what bar_view(0) held from start on.
+
+    The chart stopped asking for the whole history to keep a frame on a long
+    tick file; it is only allowed to do that if the window is identical.
+    """
+    for fn, tf in (("EURUSD_ticks.csv", 60), ("BTCUSD_ticks.csv", 300),
+                   ("NIFTY_1min.parquet", 60), ("RELIANCE_daily.csv", 86400)):
+        f = Feed(os.path.join(D, fn), tf=tf)
+        for frac in (0.37, 1.0):
+            f.i = int(f.n * frac)
+            k = f.bar_count
+            whole = f.bar_view()
+            assert whole["ts"].size == k, (fn, whole["ts"].size, k)
+            for start in (0, 1, k // 3, max(0, k - 240), k):
+                part = f.bar_view(start)
+                for key in BAR_KEYS:
+                    a, b = whole[key][start:], part[key]
+                    assert a.shape == b.shape, (fn, start, key, a.shape, b.shape)
+                    assert np.array_equal(a, b, equal_nan=True), (fn, start, key)
+        print(f"  {fn:22s} window == history at every start, {k:,} bars")
+
+
 if __name__ == "__main__":
     for fn in list(globals()):
         if fn.startswith("test_"):
