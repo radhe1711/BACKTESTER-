@@ -1196,6 +1196,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pool = None
         self._futures = []
         self._restore = None        # workspace waiting for its files to load
+        # path -> rows converted so far, written by the loader threads.  A dict
+        # assignment of one key is atomic under the GIL and the status bar is
+        # the only reader, so this needs no lock.
+        self._converting = {}
         self._failed = []
         self._auto_chart = True
         self._watch_due = 0.0
@@ -1517,9 +1521,21 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=min(16, (os.cpu_count() or 4)))
         self._auto_chart = len(paths) <= AUTO_CHART and len(self.windows) < AUTO_CHART
-        self._futures += [(p, self._pool.submit(Feed, p)) for p in paths]
+        self._futures += [(p, self._pool.submit(self._open_feed, p)) for p in paths]
         self.loader.start(16)
         self._update_status()
+
+    def _open_feed(self, path):
+        """Build a Feed on a worker thread, reporting conversion as it goes."""
+        def said(rows):
+            if rows is None:
+                self._converting.pop(path, None)
+            else:
+                self._converting[path] = rows
+        try:
+            return Feed(path, progress=said)
+        finally:
+            self._converting.pop(path, None)
 
     def _drain(self):
         """Attach whatever finished loading since the last frame."""
@@ -1740,7 +1756,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._futures:
             n = len(self.wmodel.feeds)
             self._say(self.sim, f"LOADING   {n} of {n + len(self._futures)} markets ready")
-            self._say(self.stats, "")
+            # First open of a file converts it, which on a very large one is
+            # minutes to hours.  Say so, or the window looks hung.
+            busy = sorted(self._converting.items(), key=lambda kv: -kv[1])[:2]
+            self._say(self.stats, "   ".join(
+                f"converting {os.path.basename(p)}  {r:,} rows" for p, r in busy))
             return
         if self._to_chart:
             self._say(self.sim, f"OPENING CHARTS   {len(self.windows)} done, "

@@ -611,8 +611,19 @@ class _BaseBars:
             f.close()
 
 
-def build_cache(path, out):
-    """Stream the file through Source into raw float64 columns + meta.json."""
+# Report every this many rows while converting.  A 1 TB tick file is a couple
+# of hours of one-pass conversion; without a sign of life the window looks hung
+# for the whole of it.  Rows, not a percentage: the row count of a compressed
+# or streamed CSV is not known until it has been read.
+PROGRESS_EVERY = 1 << 21
+
+
+def build_cache(path, out, progress=None):
+    """Stream the file through Source into raw float64 columns + meta.json.
+
+    `progress(rows)` is called from this thread every PROGRESS_EVERY rows, and
+    once at the end.  It must not raise and must not block.
+    """
     src = Source(path)
     tmp = out + ".part"
     shutil.rmtree(tmp, ignore_errors=True)
@@ -627,7 +638,7 @@ def build_cache(path, out):
     files = {k: open(os.path.join(tmp, k + ".f8"), "wb") for k in keys}
     base = _BaseBars(tmp) if src.kind == "tick" else None
     seed = {k: np.nan for k in ("bid", "ask", "close", "price")}
-    rows = 0
+    rows = said = 0
     try:
         last_ts = -np.inf
         for d in src.batches():
@@ -658,6 +669,9 @@ def build_cache(path, out):
                 files[k].write((np.full(d["ts"].size, np.nan) if v is None
                                 else np.ascontiguousarray(v, dtype="float64")).tobytes())
             rows += d["ts"].size
+            if progress is not None and rows - said >= PROGRESS_EVERY:
+                said = rows
+                progress(rows)
     finally:
         for f in files.values():
             f.close()
@@ -676,12 +690,18 @@ def build_cache(path, out):
     os.replace(tmp, out)
 
 
-def mapped(path):
-    """-> (meta, {column: read-only memmap}).  Builds the cache on first use."""
+def mapped(path, progress=None):
+    """-> (meta, {column: read-only memmap}).  Builds the cache on first use.
+
+    `progress(rows)` only fires on that first build; a cache that is already
+    there is mapped without reading it.
+    """
     out = cache_dir(path)
     if not os.path.exists(os.path.join(out, "meta.json")):
         os.makedirs(CACHE_DIR, exist_ok=True)
-        build_cache(path, out)
+        build_cache(path, out, progress)
+        if progress is not None:
+            progress(None)              # None means finished
     with open(os.path.join(out, "meta.json")) as f:
         meta = json.load(f)
     # np.asarray strips the memmap subclass without copying: np.memmap defines

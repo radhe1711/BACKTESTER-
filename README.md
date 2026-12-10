@@ -184,6 +184,49 @@ in those same exports -- is read as float64 rather than typed from the first
 block, which is what the reader does on its own and what used to fail the load
 with "CSV conversion error to null" on the first real value in it.
 
+## Very large files
+
+Nothing is held in memory that grows with the file. The first open converts it
+once into float64 columns on disk, which are then memory-mapped, and the chart
+reads only the bars it draws.
+
+Three things used to scale with the whole file and no longer do.
+
+**Changing the timeframe** re-bucketed every tick. The cache now also writes
+second-resolution bars while it converts, and a timeframe change aggregates
+those instead -- a column sized by seconds of trading rather than by ticks.
+Measured on 12 M synthetic ticks at 120 a second, where the base column is
+0.83% of the rows:
+
+| Timeframe | from base bars | from ticks |
+|---|---|---|
+| 1m | 0.6 ms | 46.2 ms |
+| 5m | 0.4 ms | 43.2 ms |
+| 1h | 0.3 ms | 42.4 ms |
+| 1d | 0.2 ms | 41.1 ms |
+
+The bars that come out are bit-identical to bucketing the ticks, which
+`test_engine.py` checks on every timeframe rather than assuming.
+
+**Drawing** handed the chart every bar reached so far, copied, once per chart
+per frame. On 4 M ticks spanning 8 years -- 2.58 M one-minute bars -- that was
+18.74 ms and 118 MB a frame against a 6.94 ms budget on a 144 Hz screen, so one
+chart could not hold a frame whatever else was switched off. It now asks for
+the window it draws: 0.01 ms. With **Follow** off the window comes off the
+viewbox rather than being the whole file.
+
+**The first conversion** is one pass over the data at roughly 150 MB/s per
+file, run on a worker thread so the window stays live, with the row count
+ticking up in the status bar. Files convert in parallel, one worker each.
+
+What this costs: the cache is about as much disk as the data is wide in
+float64, plus about 48 bytes per second of trading for the base bars.
+
+What is still linear in the file: that first conversion. It has no resume, so
+a 1 TB file is a long uninterrupted wait the first time, and the whole of it is
+repeated if the file changes. Measurements above are at 12 M and 4 M ticks;
+behaviour at 1 TB is extrapolated from them, not measured.
+
 ## Clock modes
 
 - **Independent** (default): every market advances on its own events. Use this
@@ -359,7 +402,13 @@ repaints/s on the integrated chip either way.
 
 ## Known limits
 
-- The cache needs about as much disk as the data it is built from.
+- The cache needs about as much disk as the data it is built from, and the
+  first build of a very large file cannot be resumed -- interrupt it and it
+  starts over.
+- Base bars are one level, a second each. A sub-second chart still re-buckets
+  the ticks, and a monthly one still reads every second in the file.
+- Oscillator panes split the window height evenly, so a dozen at once leaves
+  each a sliver.
 - `Chg %` is against the previous day's close, so a file whose first day is its
   only day shows the change from its own open.
 - Adding a file mid-replay in **Synced** mode scans it up to the current clock
