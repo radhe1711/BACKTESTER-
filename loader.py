@@ -509,7 +509,8 @@ class Source:
 # Note: the cache costs about as much disk as the data is wide in float64;
 # key on (path, size, mtime) so an edited file rebuilds itself.
 
-CACHE_V = 6          # 6: _parse_dt unit fix; 5 and earlier mis-dated string timestamps
+CACHE_V = 7          # 7: second-resolution base bars; 6: _parse_dt unit fix
+BASE_TF = 1.0        # seconds a base bar covers; see _BaseBars
 CACHE_DIR = os.environ.get("MARKET_REPLAY_CACHE") or os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "MarketReplay", "cache")
 DERIVED = ("price",)     # ffilled price: stored only for ticks, else it IS close
@@ -534,6 +535,82 @@ def _ffill(x, seed=np.nan):
     return x[-1] if x.size and np.isfinite(x[-1]) else seed
 
 
+class _BaseBars:
+    """Writes second-resolution bars while the tick columns stream past.
+
+    Changing the timeframe on a tick file re-buckets the whole file.  That is
+    fine at a few million ticks and impossible at a few billion: engine's
+    searchsorted pass does nb binary searches over the ts column and then four
+    reduceat passes over price, so a 1 TB file means hours of mostly random
+    reads.  Aggregating from these bars instead reads a column sized by
+    seconds-of-trading rather than by ticks -- on tick data arriving ten a
+    second that is a tenth of the bytes, and the result is bit-identical
+    because every timeframe the app offers is a whole number of seconds.
+
+    Cost is one extra column set, about 48 bytes a base bar.
+
+    shortcut: only one level, so a 1-second chart still re-buckets ticks and a
+    1-month chart still reads every second of the file; add coarser levels
+    (a minute, an hour) if either becomes the slow case.
+    """
+
+    KEYS = ("ts", "open", "high", "low", "close", "vol", "i")
+
+    def __init__(self, tmp, tf=BASE_TF):
+        self.tf = float(tf)
+        self.f = {k: open(os.path.join(tmp, "base_" + k + ".f8"), "wb") for k in self.KEYS}
+        self.rows = 0
+        self.held = None      # the bar still open: (first tick index, ts, price, vol)
+
+    def feed(self, i0, ts, p, v):
+        """Take one batch.  i0 is the index of ts[0] in the whole file."""
+        if v is None:
+            v = np.zeros(ts.size)
+        else:
+            # Exactly what engine's tick path does, so the two agree bit for
+            # bit -- including leaving an inf alone, which nan_to_num would not.
+            v = np.asarray(v, dtype="float64")
+            v = np.nan_to_num(v) if np.isnan(v).any() else v
+        if self.held is not None:
+            i0, hts, hp, hv = self.held
+            ts = np.concatenate((hts, ts))
+            p = np.concatenate((hp, p))
+            v = np.concatenate((hv, v))
+            self.held = None
+        if ts.size == 0:
+            return
+        bucket = np.floor(ts / self.tf)
+        s = np.concatenate(([0], np.flatnonzero(bucket[1:] != bucket[:-1]) + 1))
+        # The last bucket in the batch may still take ticks from the next one,
+        # so hold it back rather than emitting a bar that is only half there.
+        cut = int(s[-1])
+        self.held = (i0 + cut, ts[cut:], p[cut:], v[cut:])
+        if s.size > 1:
+            self._emit(i0, ts, p, v, s[:-1], cut)
+
+    def _emit(self, i0, ts, p, v, s, end):
+        e = np.empty(s.size, dtype="int64")
+        e[:-1], e[-1] = s[1:] - 1, end - 1
+        out = {"ts": np.floor(ts[s] / self.tf) * self.tf, "open": p[s],
+               "high": np.fmax.reduceat(p[:end], s),
+               "low": np.fmin.reduceat(p[:end], s),
+               "close": p[e], "vol": np.add.reduceat(v[:end], s),
+               # float64 like every other cache column, so mapped() needs no
+               # second dtype; exact to 2**53, far past any row count.
+               "i": (i0 + s).astype("float64")}
+        for k in self.KEYS:
+            self.f[k].write(np.ascontiguousarray(out[k], dtype="float64").tobytes())
+        self.rows += int(s.size)
+
+    def close(self):
+        if self.held is not None and self.held[1].size:
+            i0, ts, p, v = self.held
+            self._emit(i0, ts, p, v, np.zeros(1, dtype="int64"), ts.size)
+        self.held = None
+        for f in self.f.values():
+            f.close()
+
+
 def build_cache(path, out):
     """Stream the file through Source into raw float64 columns + meta.json."""
     src = Source(path)
@@ -548,6 +625,7 @@ def build_cache(path, out):
     # mid and up to 59.  With a book, the mid is the mark.
     use_mid = "bid" in src.cols and "ask" in src.cols
     files = {k: open(os.path.join(tmp, k + ".f8"), "wb") for k in keys}
+    base = _BaseBars(tmp) if src.kind == "tick" else None
     seed = {k: np.nan for k in ("bid", "ask", "close", "price")}
     rows = 0
     try:
@@ -573,6 +651,8 @@ def build_cache(path, out):
                 p = np.full(d["ts"].size, np.nan)
             seed["price"] = _ffill(p, seed["price"])
             d = dict(d, price=p)
+            if base is not None:
+                base.feed(rows, ts, p, d.get("vol"))
             for k in keys:
                 v = d.get(k)
                 files[k].write((np.full(d["ts"].size, np.nan) if v is None
@@ -581,12 +661,17 @@ def build_cache(path, out):
     finally:
         for f in files.values():
             f.close()
+        if base is not None:
+            base.close()
     if not rows:
         shutil.rmtree(tmp, ignore_errors=True)
         raise ValueError(f"{os.path.basename(path)}: no rows")
     with open(os.path.join(tmp, "meta.json"), "w") as f:
         json.dump({"name": src.name, "kind": src.kind, "rows": rows, "keys": keys,
-                   "cols": sorted(src.cols)}, f)
+                   "cols": sorted(src.cols),
+                   "base_tf": BASE_TF if base is not None else 0.0,
+                   "base_rows": base.rows if base is not None else 0,
+                   "base_keys": list(_BaseBars.KEYS) if base is not None else []}, f)
     shutil.rmtree(out, ignore_errors=True)
     os.replace(tmp, out)
 
@@ -604,7 +689,7 @@ def mapped(path):
     # else in a frame once there are 500 cursors reading every tick.
     cols = {k: np.asarray(np.memmap(os.path.join(out, k + ".f8"),
                                     dtype="float64", mode="r"))
-            for k in meta["keys"]}
+            for k in meta["keys"] + ["base_" + k for k in meta.get("base_keys", [])]}
     if "price" not in cols and "close" in cols:
         cols["price"] = cols["close"]        # bars already carry a gap-free close
     return meta, cols
