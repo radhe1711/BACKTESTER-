@@ -217,6 +217,140 @@ def logret(b, n):
     return {f"LOGRET {n}": r * 100}
 
 
+# ------------------------------------------------- statistical / mathematical
+# These describe the shape of the returns rather than the level of the price:
+# how far from normal the last bar is, which way the line leans, how rough the
+# path was, whether the walk trends or reverts.  All of them read only the
+# trailing n bars, which is what lets the chart compute them on a window.
+
+ANNUAL = 252.0      # periods a year used by the two annualised measures below
+
+
+def _lsq(c, n):
+    """(slope, r2) of a least-squares line through each trailing window of n.
+
+    Written out of four rolling sums rather than rolling().apply(), which
+    would call back into Python once per bar per indicator -- the chart
+    recomputes on a window several times a second.  x inside a window is
+    j - (i - n + 1), so sum(x*y) comes out of sum(j*y) and sum(y).
+    """
+    p = pd()
+    j = p.Series(np.arange(c.size, dtype="float64"), index=c.index)
+    s1 = c.rolling(n).sum()
+    sxy = (j * c).rolling(n).sum() - (j - n + 1) * s1
+    syy = (c * c).rolling(n).sum()
+    sx = n * (n - 1) / 2.0
+    sxx = (n - 1) * n * (2 * n - 1) / 6.0
+    den = float(n * sxx - sx * sx)
+    if den == 0.0:                      # n == 1: a single point has no slope
+        return c * np.nan, c * np.nan
+    num = n * sxy - sx * s1
+    tss = (n * syy - s1 * s1).replace(0.0, np.nan)
+    return num / den, (num * num) / (den * tss)
+
+
+@ind("Z-Score", "osc", 20)
+def zscore(b, n):
+    """How many standard deviations the close sits from its own mean."""
+    c = _s(b["close"])
+    sd = c.rolling(n).std(ddof=0).replace(0.0, np.nan)
+    return {f"Z {n}": _out((c - c.rolling(n).mean()) / sd)}
+
+
+@ind("Linear Regression Slope", "osc", 20)
+def lr_slope(b, n):
+    """Least-squares slope of the close over n bars, in price per bar."""
+    return {f"LRS {n}": _out(_lsq(_s(b["close"]), n)[0])}
+
+
+@ind("Linear Regression R2", "osc", 20)
+def lr_r2(b, n):
+    """How much of the move that slope explains: 1 a straight line, 0 noise."""
+    return {f"R2 {n}": _out(_lsq(_s(b["close"]), n)[1])}
+
+
+@ind("Realized Volatility %", "osc", 20)
+def realized_vol(b, n):
+    """Annualised standard deviation of log returns, in percent.
+
+    shortcut: 252 periods a year is right for daily bars and a fixed scale on
+    any other; pass the feed's timeframe in if a per-timeframe figure is ever
+    wanted.
+    """
+    r = np.log(_s(b["close"])).diff()
+    return {f"RV {n}": _out(r.rolling(n).std(ddof=0) * np.sqrt(ANNUAL) * 100)}
+
+
+@ind("Sharpe Ratio", "osc", 60)
+def sharpe(b, n):
+    """Mean log return over its own standard deviation, annualised.
+
+    shortcut: no risk-free rate, and the same 252 as Realized Volatility.
+    """
+    r = np.log(_s(b["close"])).diff()
+    sd = r.rolling(n).std(ddof=0).replace(0.0, np.nan)
+    return {f"SHARPE {n}": _out(r.rolling(n).mean() / sd * np.sqrt(ANNUAL))}
+
+
+@ind("Return Skew", "osc", 60)
+def ret_skew(b, n):
+    """Lopsidedness of the last n returns: negative means the tail is down."""
+    return {f"SKEW {n}": _out(_s(b["close"]).pct_change().rolling(n).skew())}
+
+
+@ind("Return Kurtosis", "osc", 60)
+def ret_kurt(b, n):
+    """Fatness of the tails, excess over normal: 0 is normal, higher jumps more."""
+    return {f"KURT {n}": _out(_s(b["close"]).pct_change().rolling(n).kurt())}
+
+
+@ind("Return Autocorrelation", "osc", 60)
+def ret_autocorr(b, n):
+    """Correlation of each return with the one before it.
+
+    Above zero the moves follow through, below zero they snap back.
+    """
+    r = _s(b["close"]).pct_change()
+    return {f"AC1 {n}": _out(r.rolling(n).corr(r.shift(1)))}
+
+
+@ind("Hurst Exponent", "osc", 100)
+def hurst(b, n):
+    """0.5 a random walk, above it trends, below it reverts.
+
+    From the variance ratio of log returns at two horizons: the spread of a
+    k-bar return grows as k**H, so comparing one bar against n//4 gives H
+    directly.  The full rescaled-range ladder would need a Python pass per
+    window for an answer this one tracks closely.
+    """
+    lc = np.log(_s(b["close"]))
+    k = max(2, n // 4)
+    s1 = lc.diff().rolling(n).std(ddof=0).replace(0.0, np.nan)
+    sk = lc.diff(k).rolling(n).std(ddof=0)
+    return {f"HURST {n}": _out(np.log(sk / s1) / np.log(k))}
+
+
+@ind("Drawdown %", "osc", 60)
+def drawdown(b, n):
+    """How far below the highest close of the last n bars the price now sits."""
+    c = _s(b["close"])
+    return {f"DD {n}": _out(100 * (c / c.rolling(n).max().replace(0.0, np.nan) - 1))}
+
+
+@ind("Efficiency Ratio", "osc", 20)
+def efficiency(b, n):
+    """Net move divided by the path walked to get there: 1 straight, 0 noise."""
+    c = _s(b["close"])
+    path = c.diff().abs().rolling(n).sum().replace(0.0, np.nan)
+    return {f"ER {n}": _out((c - c.shift(n)).abs() / path)}
+
+
+@ind("Percentile Rank", "osc", 60)
+def pct_rank(b, n):
+    """Where the close sits among the last n closes, 0 to 100."""
+    return {f"PCTR {n}": _out(100 * _s(b["close"]).rolling(n).rank(pct=True))}
+
+
 def compute(name, bars, n):
     """{label: array} for one indicator, or {} if the name is unknown."""
     entry = REGISTRY.get(name)

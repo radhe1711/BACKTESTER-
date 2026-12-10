@@ -96,17 +96,44 @@ bars, like TradingView.
 Overlays draw on the price: SMA, EMA, WMA, Bollinger Bands, Donchian Channel,
 Keltner Channel, VWAP.
 
-Oscillators get their own pane under the price, sharing its time axis: RSI,
-MACD, Stochastic, Williams %R, CCI, ATR, ADX, Momentum, Std Dev, OBV, MFI,
-and the two rate measures:
+Oscillators each get a pane of their own under the price, stacked in the
+order you chose them and all sharing the price chart's time axis. A pane
+appears with its indicator and goes away with it, and carries the indicator's
+name in its top-left corner.
+
+They get a pane each rather than one shared pane because they do not share a
+scale: RSI runs 0 to 100, Hurst 0 to 1 and Drawdown below zero, so the one
+with the smaller range would flatten onto the edge.
+
+**Market oscillators:** RSI, MACD, Stochastic, Williams %R, CCI, ATR, ADX,
+Momentum, Std Dev, OBV, MFI.
+
+**Rates of change:**
 
 | Indicator | Is |
 |---|---|
 | `Rate of Change %` | `100 * (close / close[-n] - 1)` -- plain percent change |
 | `Rate of Return (log) %` | `100 * ln(close / close[-n])` -- adds up across windows |
 
-The pane appears when the first oscillator is switched on and goes away with
-the last one.
+**Statistical measures**, all read off the last `n` bars:
+
+| Indicator | Is |
+|---|---|
+| `Z-Score` | how many standard deviations the close is from its mean |
+| `Linear Regression Slope` | least-squares slope, in price per bar |
+| `Linear Regression R2` | how much of the move that slope explains, 0 to 1 |
+| `Realized Volatility %` | annualised standard deviation of log returns |
+| `Sharpe Ratio` | mean log return over its standard deviation, annualised |
+| `Return Skew` | lopsidedness of the returns; negative means the tail is down |
+| `Return Kurtosis` | fatness of the tails, excess over normal |
+| `Return Autocorrelation` | each return against the one before it, -1 to 1 |
+| `Hurst Exponent` | 0.5 a random walk, above trends, below reverts |
+| `Drawdown %` | how far below the highest close of the last `n` bars |
+| `Efficiency Ratio` | net move over the path walked, 1 straight and 0 noise |
+| `Percentile Rank` | where the close sits among the last `n`, 0 to 100 |
+
+Realized Volatility and Sharpe annualise with 252 periods and no risk-free
+rate, which is right for daily bars and a fixed scale on any other.
 
 Indicators read bars, so a period of 20 means 20 bars of the chart's
 timeframe. Turning one on while the tick **Quotes** view is showing moves the

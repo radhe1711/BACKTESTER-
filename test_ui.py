@@ -180,29 +180,46 @@ print(f"  retimeframe {n1} -> {n5} bars")
 
 # indicators: on one chart, then on every chart
 mw = w.windows[0]
-assert not mw.osc.isVisible(), "indicator pane should start hidden"
+assert not mw._osc, "no oscillator panes before any indicator"
 
 mw.set_indicators([("SMA", 20)])
 qa.processEvents()
-assert not mw.osc.isVisible(), "a price overlay must not open the indicator pane"
+assert not mw._osc, "a price overlay must not open an oscillator pane"
 sma = mw._ind_curves["SMA 20"][0].getData()[1]
 assert sma is not None and np.isfinite(sma).any(), "SMA drew nothing"
 
 mw.set_indicators([("SMA", 20), ("RSI", 14), ("Rate of Change %", 7)])
 qa.processEvents()
-assert mw.osc.isVisible(), "an oscillator must open the indicator pane"
+# each oscillator gets a pane of its own: sharing one would flatten whichever
+# has the smaller range onto the floor
+assert set(mw._osc) == {"RSI", "Rate of Change %"}, sorted(mw._osc)
 assert not mw.chart.getPlotItem().getAxis("bottom").style["showValues"], \
     "two time axes would be drawn"
+shown = [n for n, (c, _) in mw._osc.items()
+         if c.getPlotItem().getAxis("bottom").style["showValues"]]
+assert len(shown) == 1, f"exactly one pane should carry times, got {shown}"
 rsi = mw._ind_curves["RSI 14"][0].getData()[1]
 rsi = rsi[np.isfinite(rsi)]
 assert rsi.size and 0 <= rsi.min() and rsi.max() <= 100, "RSI out of range on the chart"
-assert mw._ind_curves["RSI 14"][1] is mw.osc_pi, "RSI landed on the price pane"
+assert mw._ind_curves["RSI 14"][1] is mw._osc["RSI"][1], "RSI left its own pane"
+assert mw._ind_curves["ROC 7"][1] is mw._osc["Rate of Change %"][1], "ROC in the wrong pane"
 assert mw._ind_curves["SMA 20"][1] is mw.chart.getPlotItem(), "SMA left the price pane"
-print(f"  {len(mw._ind_curves)} indicator curves, oscillators in their own pane")
+print(f"  {len(mw._ind_curves)} curves, {len(mw._osc)} oscillator panes, one axis labelled")
+
+# two oscillators on very different scales must not share a Y range
+mw.set_indicators([("RSI", 14), ("Hurst Exponent", 100)])
+qa.processEvents(); mw.refresh(force=True); qa.processEvents()
+ranges = {n: c.getPlotItem().getViewBox().viewRange()[1] for n, (c, _) in mw._osc.items()}
+assert ranges["RSI"][1] > 10 > ranges["Hurst Exponent"][1], \
+    f"panes share a scale: {ranges}"
+print(f"  RSI pane {ranges['RSI'][0]:.0f}..{ranges['RSI'][1]:.0f}, "
+      f"Hurst pane {ranges['Hurst Exponent'][0]:.2f}..{ranges['Hurst Exponent'][1]:.2f}")
 
 mw.set_indicators([])
 qa.processEvents()
-assert not mw.osc.isVisible(), "pane should hide again when the last one goes"
+assert not mw._osc, "panes should go when the last oscillator does"
+assert mw.chart.getPlotItem().getAxis("bottom").style["showValues"], \
+    "the price axis must take its times back"
 
 w.indicators = [("EMA", 50)]
 for win in w.windows:
