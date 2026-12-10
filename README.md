@@ -86,6 +86,38 @@ tick.
 | Close Charts / Clear | close the charts / drop every market |
 | GPU | draw the charts through OpenGL (off by default - see below) |
 
+## Indicators
+
+**Indicators** in the toolbar sets them for every chart, now and for charts
+opened later. The **Indicators** button on a chart's own header sets them for
+that chart alone and overrides the shared set. Each one takes a period in
+bars, like TradingView.
+
+Overlays draw on the price: SMA, EMA, WMA, Bollinger Bands, Donchian Channel,
+Keltner Channel, VWAP.
+
+Oscillators get their own pane under the price, sharing its time axis: RSI,
+MACD, Stochastic, Williams %R, CCI, ATR, ADX, Momentum, Std Dev, OBV, MFI,
+and the two rate measures:
+
+| Indicator | Is |
+|---|---|
+| `Rate of Change %` | `100 * (close / close[-n] - 1)` -- plain percent change |
+| `Rate of Return (log) %` | `100 * ln(close / close[-n])` -- adds up across windows |
+
+The pane appears when the first oscillator is switched on and goes away with
+the last one.
+
+Indicators read bars, so a period of 20 means 20 bars of the chart's
+timeframe. Turning one on while the tick **Quotes** view is showing moves the
+chart to **Candles**, because there is nothing for it to read otherwise.
+
+They are computed over what is on screen plus a run-up, not the whole file, so
+the cost follows the window and not the size of the data. They also refresh at
+10 Hz rather than with every frame -- seven of them cost 2.8 ms to compute and
+all twenty cost 10.6 ms, against a 6.9 ms frame at 144 fps, and they move far
+too slowly to be worth a frame each. `MARKET_REPLAY_IND_HZ` changes that rate.
+
 ## Data
 
 Any of CSV, TSV, Parquet, Feather/Arrow, JSON/JSONL, Excel, plain or `.gz` /
@@ -271,6 +303,8 @@ repaints/s on the integrated chip either way.
 | `make_samples.py` | sample data generator |
 | `icon.py` | draws `marketreplay.ico` at every size Windows asks for |
 | env | `MARKET_REPLAY_FPS` (144), `MARKET_REPLAY_WATCH_HZ` (5), `MARKET_REPLAY_CACHE` |
+| `indicators.py` | the indicator maths, pandas rolling/ewm over bar arrays |
+| `test_indicators.py` | checks each one against its definition |
 | `install.ps1` | Desktop + Start Menu shortcuts for a source copy |
 | `MarketReplay.spec` | PyInstaller build: one folder, no Python needed |
 | `installer/MarketReplay.iss` | Inno Setup script, makes `MarketReplay-Setup.exe` |

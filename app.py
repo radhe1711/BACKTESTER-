@@ -23,11 +23,13 @@ warnings.filterwarnings("ignore", "All-NaN slice", RuntimeWarning)
 from PySide6 import QtCore, QtGui, QtOpenGL, QtWidgets
 
 from engine import BAR_KEYS, BASE_RATE, Clock, Feed
+import indicators as ta
 
 __version__ = "0.1.0"
 
 FPS = int(os.environ.get("MARKET_REPLAY_FPS", "144"))   # frames and clock steps/s
 WATCH_HZ = int(os.environ.get("MARKET_REPLAY_WATCH_HZ", "5"))  # readable, not smooth
+IND_HZ = int(os.environ.get("MARKET_REPLAY_IND_HZ", "10"))     # indicators move slowly
 AUTO_CHART = 8    # open this many files as charts; past that, watch list only
 STEP_SHARE = 0.22     # share of a frame the data step may use ...
 PAINT_SHARE = 0.75    # ... and the share drawing may use. Measured separately:
@@ -53,6 +55,10 @@ FG, DIM, GRID, LINE = _T["FG"], _T["DIM"], _T["GRID"], _T["LINE"]
 ACCENT, ACCENT_HI, ON_ACCENT = _T["ACCENT"], _T["ACCENT_HI"], _T["ON_ACCENT"]
 UP, DOWN, BID, ASK = _T["UP"], _T["DOWN"], _T["BID"], _T["ASK"]
 LAST, MARK = _T["LAST"], _T["MARK"]
+# Indicator curves, in theme order. Warm hues only, like the rest of the palette.
+INDC = (("#D97757", "#5FA98A", "#D9A441", "#B98BA5", "#C7B393", "#7FA3B0")
+        if DARK_UI else
+        ("#C96442", "#1F7A5C", "#B07A14", "#8E5F7E", "#9A8259", "#4D7A88"))
 UI_FONT = "Segoe UI" if sys.platform == "win32" else "Helvetica Neue"
 SERIF = "Georgia"                                    # stand-in for Claude's display serif
 MONO = "Cascadia Mono" if sys.platform == "win32" else "Menlo"
@@ -231,6 +237,25 @@ class TimeAxis(pg.AxisItem):
         return out
 
 
+def style_plot(chart):
+    """House styling for a plot, and its PlotItem back."""
+    pi = chart.getPlotItem()
+    chart.setBackground(PLOT)
+    pi.showGrid(x=True, y=True, alpha=0.45 if DARK_UI else 0.25)
+    pi.showAxis("right")
+    pi.getAxis("right").setWidth(74)
+    pi.hideAxis("left")
+    pi.setMenuEnabled(False)
+    pi.setClipToView(True)
+    for name in ("bottom", "right"):
+        ax = pi.getAxis(name)
+        ax.setStyle(autoExpandTextSpace=False, showValues=True, tickLength=4)
+        ax.setPen(pg.mkPen(LINE))
+        ax.setTextPen(pg.mkPen(DIM))
+        ax.setTickFont(QtGui.QFont(MONO, 8))
+    return pi
+
+
 class Chart(pg.PlotWidget):
     """Plot whose wheel zooms the number of visible bars while following the tape."""
 
@@ -249,6 +274,64 @@ class Chart(pg.PlotWidget):
 
 
 # --------------------------------------------------------------- market window
+
+class IndicatorDialog(QtWidgets.QDialog):
+    """Tick the indicators you want and set each period. Used for one chart and
+    for every chart at once -- the only difference is the title."""
+
+    def __init__(self, parent, current, title):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        have = dict(current)
+        self.rows = {}
+
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(4)
+        for row, name in enumerate(ta.REGISTRY):
+            box = QtWidgets.QCheckBox(name)
+            box.setChecked(name in have)
+            spin = QtWidgets.QSpinBox()
+            spin.setRange(1, 5000)
+            spin.setValue(have.get(name, ta.default_period(name)))
+            spin.setToolTip("Period, in bars of the chart's timeframe.")
+            where = QtWidgets.QLabel("own pane" if ta.pane_of(name) == "osc" else "on price")
+            where.setObjectName("field")
+            grid.addWidget(box, row, 0)
+            grid.addWidget(spin, row, 1)
+            grid.addWidget(where, row, 2)
+            self.rows[name] = (box, spin)
+
+        inner = QtWidgets.QWidget()
+        inner.setLayout(grid)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidget(inner)
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumSize(380, 420)
+
+        buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        clear = buttons.addButton("Clear all", QtWidgets.QDialogButtonBox.ResetRole)
+        clear.clicked.connect(lambda: [b.setChecked(False) for b, _ in self.rows.values()])
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(scroll)
+        lay.addWidget(buttons)
+
+    def picked(self):
+        return [(name, spin.value()) for name, (box, spin) in self.rows.items()
+                if box.isChecked()]
+
+    @staticmethod
+    def pick(parent, current, title):
+        """The chosen [(name, period)], or None if the dialog was cancelled."""
+        dlg = IndicatorDialog(parent, current, title)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return None
+        return dlg.picked()
+
 
 class MarketWindow(QtWidgets.QWidget):
     def __init__(self, feed: Feed, on_close):
@@ -280,6 +363,10 @@ class MarketWindow(QtWidgets.QWidget):
         self.follow.setChecked(True)
         self.follow.toggled.connect(self._changed)
 
+        self.ind_btn = QtWidgets.QPushButton("Indicators")
+        self.ind_btn.setToolTip("Indicators on this chart only.")
+        self.ind_btn.clicked.connect(self._edit_indicators)
+
         self.readout = QtWidgets.QLabel("")
         self.readout.setFont(mono)
         self.readout.setTextFormat(QtCore.Qt.RichText)
@@ -300,7 +387,7 @@ class MarketWindow(QtWidgets.QWidget):
         bar.addWidget(title)
         bar.addWidget(badge)
         bar.addStretch(1)
-        for w in (field("View"), self.view, field("TF"), self.tf, self.follow):
+        for w in (field("View"), self.view, field("TF"), self.tf, self.follow, self.ind_btn):
             bar.addWidget(w)
         rows = QtWidgets.QVBoxLayout()
         rows.setContentsMargins(11, 7, 11, 7)
@@ -313,20 +400,7 @@ class MarketWindow(QtWidgets.QWidget):
 
         self.axis = TimeAxis(orientation="bottom")
         self.chart = Chart(self.axis)
-        pi = self.chart.getPlotItem()
-        self.chart.setBackground(PLOT)
-        pi.showGrid(x=True, y=True, alpha=0.45 if DARK_UI else 0.25)
-        pi.showAxis("right")
-        pi.getAxis("right").setWidth(74)
-        pi.hideAxis("left")
-        pi.setMenuEnabled(False)
-        pi.setClipToView(True)
-        for name in ("bottom", "right"):
-            ax = pi.getAxis(name)
-            ax.setStyle(autoExpandTextSpace=False, showValues=True, tickLength=4)
-            ax.setPen(pg.mkPen(LINE))
-            ax.setTextPen(pg.mkPen(DIM))
-            ax.setTickFont(QtGui.QFont(MONO, 8))
+        pi = style_plot(self.chart)
         self.candles = CandleItem()
         pi.addItem(self.candles)
         self.curves = {
@@ -343,11 +417,25 @@ class MarketWindow(QtWidgets.QWidget):
                                                          "anchors": [(0, 0.5), (0, 0.5)]})
         pi.addItem(self.mark, ignoreBounds=True)
 
+        # Oscillators cannot share the price axis -- RSI runs 0..100 against a
+        # price in the thousands, so it would be a flat line on the floor.
+        # They get their own pane under the price, sharing its X range, and it
+        # stays hidden until something needs it.
+        self.osc_axis = TimeAxis(orientation="bottom")
+        self.osc = Chart(self.osc_axis)
+        self.osc_pi = style_plot(self.osc)
+        self.osc.setXLink(self.chart)
+        self.osc.hide()
+        self.inds = []                      # [(indicator name, period)]
+        self._ind_curves = {}               # label -> (curve, PlotItem)
+        self._ind_at, self._ind_key = 0.0, None
+
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         lay.addWidget(head)
-        lay.addWidget(self.chart)
+        lay.addWidget(self.chart, 3)
+        lay.addWidget(self.osc, 1)
         self.setWindowTitle(os.path.basename(feed.path))
 
     # -- controls ------------------------------------------------------------
@@ -358,6 +446,75 @@ class MarketWindow(QtWidgets.QWidget):
         self._dirty = True
         self._yr = None
         self.refresh(force=True)
+
+    def _edit_indicators(self):
+        picked = IndicatorDialog.pick(self, self.inds, f"Indicators -- {self.feed.name}")
+        if picked is not None:
+            self.set_indicators(picked)
+
+    def set_indicators(self, specs):
+        """Show exactly these (name, period) indicators. Rebuilds the curves."""
+        self.inds = list(specs)
+        # These are bar indicators: a period means n bars. Asking for one while
+        # the tick view is showing would draw nothing at all, so move the view.
+        if self.inds and self.view.currentText() == "Quotes" and self.view.isEnabled():
+            self.view.setCurrentText("Candles")
+        for curve, pane in self._ind_curves.values():
+            pane.removeItem(curve)
+        self._ind_curves = {}
+        self.osc.setVisible(any(ta.pane_of(n) == "osc" for n, _ in self.inds))
+        # Only one time axis should carry labels, and it has to be the bottom one.
+        self.chart.getPlotItem().getAxis("bottom").setStyle(
+            showValues=not self.osc.isVisible())
+        self._ind_key = None            # redraw now, do not wait for IND_HZ
+        self._dirty = True
+        self.refresh(force=True)
+
+    def _curve(self, label, pane_name):
+        """The curve for one indicator line, made the first time it is drawn."""
+        hit = self._ind_curves.get(label)
+        if hit is None:
+            pane = self.osc_pi if pane_name == "osc" else self.chart.getPlotItem()
+            colour = INDC[len(self._ind_curves) % len(INDC)]
+            curve = pane.plot(pen=pg.mkPen(colour, width=1))
+            curve.setDownsampling(auto=True, method="peak")
+            self._ind_curves[label] = hit = (curve, pane)
+        return hit[0]
+
+    def _draw_indicators(self, bars, lo, total, x):
+        if not self.inds or total == 0:
+            for curve, _ in self._ind_curves.values():
+                curve.setData(np.empty(0), np.empty(0))
+            self._ind_key = None
+            return
+
+        # Indicators are the dearest thing on the chart: measured on this
+        # machine, seven of them cost 2.8 ms a frame and all twenty cost 10.6,
+        # against a 6.9 ms budget at 144 fps.  They also barely move between
+        # frames, so recompute them at IND_HZ instead.
+        # Skipping is only safe while the bar window is unchanged -- then x is
+        # identical too, and the curves still line up with the candles.  A new
+        # bar changes the key and forces the work immediately.
+        now = time.monotonic()
+        key = (lo, total, self.feed.tf, len(self.inds))
+        if key == self._ind_key and now - self._ind_at < 1.0 / IND_HZ:
+            return
+        self._ind_at, self._ind_key = now, key
+
+        drawn = set()
+        for name, n in self.inds:
+            # Feed the indicator only what is on screen plus its run-up, so the
+            # cost follows the window and not the size of the file.
+            w = max(0, lo - ta.WARMUP(n))
+            sub = {k: np.asarray(bars[k][w:total], dtype="float64")
+                   if k in bars else np.zeros(total - w)
+                   for k in ("open", "high", "low", "close", "vol")}
+            for label, series in ta.compute(name, sub, n).items():
+                self._curve(label, ta.pane_of(name)).setData(x, series[lo - w:])
+                drawn.add(label)
+        for label, (curve, _) in self._ind_curves.items():
+            if label not in drawn:
+                curve.setData(np.empty(0), np.empty(0))
 
     def _retimeframe(self, *_):
         self.feed.set_tf(TIMEFRAMES[self.tf.currentIndex()][1])
@@ -388,6 +545,7 @@ class MarketWindow(QtWidgets.QWidget):
             self.curves["last"].setData(x, last if np.isfinite(last).any() else np.full(x.size, np.nan))
             hi_src = [t.view("bid", lo), t.view("ask", lo), last]
             total = t.n
+            self._draw_indicators({}, lo, 0, x)   # indicators need bars, not quotes
         else:
             b = f.bar_view()
             total = b["ts"].size
@@ -400,6 +558,8 @@ class MarketWindow(QtWidgets.QWidget):
             cols = max(60, self.chart.viewport().width() // 3)    # >=3 px a candle
             self.candles.set_data(*bin_bars(x, o, h, l, cl, cols))
             hi_src = [h, l]
+            self.osc_axis.ts = b["ts"]
+            self._draw_indicators(b, lo, total, x)
 
         if self.chart.follow and x.size:
             vb = self.chart.getPlotItem().getViewBox()
@@ -908,6 +1068,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.resize(1480, 900)
         self.clock = Clock(fps=FPS)
         self.windows: list[MarketWindow] = []
+        self.indicators = []        # applied to every chart, and to new ones
         self.playing = False
         self._eps = 0.0
         self._last_frame = time.perf_counter()
@@ -1035,6 +1196,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.mode.setToolTip(chr(10).join(_tips))
         self.mode.currentTextChanged.connect(self._set_mode)
         tb.addWidget(self.mode)
+        tb.addSeparator()
+        act("Indicators", self.edit_all_indicators, "Ctrl+I",
+            "Indicators for every chart, including ones opened later."
+            + chr(10) + "Each chart's own Indicators button overrides this for that chart.")
         tb.addSeparator()
         self.gpu = QtWidgets.QCheckBox("GPU")
         # --gpu sets the pyqtgraph option at import time, when there is no
@@ -1165,8 +1330,18 @@ class MainWindow(QtWidgets.QMainWindow):
         sub.resize(760, 420)
         sub.show()
         self.windows.append(w)
+        if self.indicators:
+            w.set_indicators(self.indicators)
         w.refresh(force=True)
         self._update_status()
+
+    def edit_all_indicators(self):
+        picked = IndicatorDialog.pick(self, self.indicators, "Indicators -- every chart")
+        if picked is None:
+            return
+        self.indicators = picked
+        for w in self.windows:
+            w.set_indicators(picked)
 
     @property
     def on_wall(self):
