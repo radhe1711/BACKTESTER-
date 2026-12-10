@@ -1,5 +1,5 @@
 ; Inno Setup script for Market Replay.  Compiled by .github/workflows/release.yml.
-;   iscc /DAppVersion=0.1.0 installer\MarketReplay.iss
+;   iscc /DAppVersion=0.2.0 installer\MarketReplay.iss
 ;
 ; It installs the PyInstaller folder build, so the machine needs no Python and
 ; no pip.  AppId is a fixed GUID: keep it, because it is how Windows knows an
