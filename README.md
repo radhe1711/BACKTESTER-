@@ -1,7 +1,8 @@
 # Market Replay
 
 Replays historical market data the way the market produced it: one window per
-market, all running at once, tick-by-tick or bar-by-bar, up to 100x speed.
+market, all running at once, tick-by-tick or bar-by-bar, from real time up to
+a million times it.
 
 ## Download
 
@@ -24,7 +25,7 @@ python app.py
 
 ![499 NIFTY stocks replaying at once](wall_default.png)
 
-*499 NSE stocks, minute bars, replaying together at 100x -- the Wall, which
+*499 NSE stocks, minute bars, replaying together flat out -- the Wall, which
 is what you land on when you open more files than fit as charts.*
 
 `Open Data...` (Ctrl+O) at any time, including mid-replay. Pass files on the
@@ -74,7 +75,8 @@ tick.
 | Space | play / pause |
 | S | one frame |
 | R | rewind every market |
-| Speed slider | 1x - 100x (10 to 100,000 events per second, squared) |
+| Speed slider | 1x to 1,000,000x real time, logarithmic |
+| 1x / 1 min/s / 1 hr/s / 1 day/s | speed presets: real time, then a minute, an hour or a day of market per real second |
 | Clock | Independent or Synced (see below) |
 | Mouse wheel | zoom the number of visible bars while Follow is on |
 | Follow off | normal pan / zoom, chart stops auto-scrolling |
@@ -236,9 +238,25 @@ behaviour at 1 TB is extrapolated from them, not measured.
   is real. A market whose data starts later stays shut until the clock reaches
   it, exactly as it would live. Switching restarts the replay.
 
-Speed is events per second, not a multiple of real time, so overnight and
-weekend gaps are skipped rather than waited out, and daily bars and raw ticks
-are both watchable through the same slider.
+## Speed
+
+Speed is a multiple of real time. At **1x** a one-minute candle takes a real
+minute, which is the point of a replay: the market arrives at the pace you
+would have traded it. The presets are the sizes worth having -- real time, then
+a minute, an hour or a day of market per real second -- and the slider is
+logarithmic, so it is fine at the bottom (1x, 1.1x, 1.3x, 1.7x) and reaches a
+million times real time at the top.
+
+A shut market is jumped, not waited out. When the next tick is further away
+than twenty times the file's mean tick spacing, the clock moves straight to it,
+so an overnight or a weekend costs one frame instead of sixteen real hours. A
+merely quiet market is not jumped: the wait is the data.
+
+Daily bars at 1x advance one bar a day, which is correct and useless. Press
+**1 day/s**, or any speed above it.
+
+**Step** (`S`) always advances exactly one row, whatever the speed, because at
+1x a single frame of time is almost nothing.
 
 ## Scale
 
@@ -265,7 +283,8 @@ second, so a slower loop takes bigger steps.
 
 What matters is how often the markets are actually redrawn, so every number
 below is measured repaints a second with a live timer, not loop iterations.
-499 NIFTY markets replaying at 100x in a 1600x900 window, on a 144 Hz screen:
+499 NIFTY markets replaying flat out in a 1600x900 window, on a 144 Hz screen
+(the speed slider at the top, so the frame budget is what limits it, not the clock):
 
 | what is on screen | repaints/s |
 |---|---|

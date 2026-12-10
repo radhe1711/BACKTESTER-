@@ -315,6 +315,98 @@ def test_conversion_reports_progress():
           f"silent on reopen")
 
 
+def test_one_x_is_real_time():
+    """At 1x a minute of market must take a real minute.
+
+    It used to take 2.4 real seconds: "1x" meant ten events a second, an event
+    budget rather than a clock, so the speed depended on how dense the file
+    was instead of on time.
+    """
+    for fn in ("EURUSD_ticks.csv", "BTCUSD_ticks.csv"):
+        f = Feed(os.path.join(D, fn), tf=60)
+        c = Clock(fps=60.0)
+        c.add(f)
+        c.speed = 1.0
+        dt, frames = 1.0 / 60, 0
+        while f.bar_count < 2 and frames < 60 * 300:
+            c.step(dt, cap=1 << 20)
+            frames += 1
+        real = frames * dt
+        assert 57.0 <= real <= 63.0, f"{fn}: one 1-minute bar took {real:.1f} real s at 1x"
+        print(f"  {fn:22s} one 1-minute bar in {real:.1f} real seconds at 1x")
+
+
+def test_speed_multiplies_real_time():
+    """Speed must be a multiplier on the clock, not a data rate."""
+    f = Feed(os.path.join(D, "EURUSD_ticks.csv"), tf=60)
+    start = float(f.ts[0])
+    for mult in (1, 2, 10, 100, 1000):
+        f.reset()
+        c = Clock(fps=60.0)
+        c.add(f)
+        c.speed = float(mult)
+        for _ in range(600):                     # 10 real seconds at 60 fps
+            c.step(1.0 / 60, cap=1 << 20)
+        covered = f.t - start
+        want = 10.0 * mult
+        # Gaps are jumped, so the clock may run ahead of the multiplier but
+        # must never fall behind it.
+        assert covered >= want * 0.98, (
+            f"{mult}x covered {covered:.0f} simulated s in 10 real s, wanted {want:.0f}")
+        print(f"  {mult:>5}x: 10 real seconds replayed {covered:>10,.0f} simulated seconds")
+
+
+def test_dead_air_is_jumped_not_waited_out():
+    """A shut market must be skipped; a quiet one must not.
+
+    Without this, 1x on a file with an overnight in it would sit for sixteen
+    real hours showing nothing.
+    """
+    import tempfile
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "gapped.csv")
+    # two sessions a tick a second, with sixteen hours of nothing between them
+    rows = ["timestamp,bid,ask,volume"]
+    for i in range(600):
+        rows.append(f"{1700000000 + i}.0,1.1000,1.1001,1")
+    for i in range(600):
+        rows.append(f"{1700000000 + 16 * 3600 + i}.0,1.2000,1.2001,1")
+    open(path, "w").write("\n".join(rows) + "\n")
+
+    f = Feed(path, tf=60)
+    c = Clock(fps=60.0)
+    c.add(f)
+    c.speed = 1.0
+    frames = 0
+    while f.count < f.n and frames < 60 * 3000:
+        c.step(1.0 / 60, cap=1 << 20)
+        frames += 1
+    real = frames / 60.0
+    # 1200 seconds of actual market, plus one frame to cross the gap.  Waiting
+    # the gap out at 1x would be 16 hours.
+    assert real < 1400, f"the overnight was waited out: {real:.0f} real s"
+    assert real > 1100, f"the live sessions were skipped too: {real:.0f} real s"
+    assert f.count == f.n, (f.count, f.n)
+    print(f"  600 s + 16 h gap + 600 s replayed in {real:.0f} real seconds at 1x")
+
+
+def test_step_still_advances_one_row():
+    """Step must move regardless of speed: at 1x a frame of time is nothing."""
+    f = Feed(os.path.join(D, "EURUSD_ticks.csv"), tf=60)
+    c = Clock(fps=60.0)
+    c.add(f)
+    c.speed = 1.0
+    before = f.count
+    c.step(budget=1)
+    assert f.count == before + 1, (before, f.count)
+    # and playing on from a step must not jump back or leap forward
+    t_after_step = f.t
+    c.step(1.0 / 60, cap=1 << 20)
+    assert f.t >= t_after_step, (t_after_step, f.t)
+    assert f.t - t_after_step < 1.0, "playing after Step jumped the clock"
+    print("  Step advances one row and leaves the clock where it put it")
+
+
 if __name__ == "__main__":
     for fn in list(globals()):
         if fn.startswith("test_"):

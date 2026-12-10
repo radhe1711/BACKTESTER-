@@ -23,7 +23,7 @@ np.seterr(invalid="ignore")
 warnings.filterwarnings("ignore", "All-NaN slice", RuntimeWarning)
 from PySide6 import QtCore, QtGui, QtOpenGL, QtWidgets
 
-from engine import BAR_KEYS, BASE_RATE, Clock, Feed
+from engine import BAR_KEYS, Clock, Feed
 import indicators as ta
 
 __version__ = "0.3.0"
@@ -252,6 +252,30 @@ def screen_fps(default=60.0):
     rate = float(scr.refreshRate()) if scr is not None else 0.0
     # Drivers under a virtual display report 0, or occasionally nonsense.
     return rate if 24.0 <= rate <= 480.0 else default
+
+
+# The slider is logarithmic, 1x to a million.  Squared was fine when the knob
+# meant events a second, but now that it multiplies real time the useful range
+# is enormous: practising a scalp wants 1x to 3x, and walking a decade of daily
+# bars wants a day a second.  A log scale is fine at the bottom and wide at the
+# top; squared was coarse at the bottom and nowhere near wide enough.
+SPEED_DECADES = 6.0
+
+
+def speed_of(v):
+    """Slider position (1..100) -> multiplier on real time."""
+    return 10.0 ** ((v - 1) / 99.0 * SPEED_DECADES)
+
+
+def slider_for(mult):
+    """Multiplier -> nearest slider position."""
+    import math
+    return max(1, min(100, round(1 + math.log10(max(1.0, mult)) / SPEED_DECADES * 99)))
+
+
+def fmt_speed(mult):
+    """A multiplier as something readable: 1x, 2.5x, 3,600x, 1,000,000x."""
+    return f"{mult:,.0f}x" if mult >= 10 else f"{mult:.2g}x"
 
 
 def style_plot(chart):
@@ -1298,19 +1322,26 @@ class MainWindow(QtWidgets.QMainWindow):
         tb.addWidget(self._field("Speed"))
         self.speed = QtWidgets.QSlider(QtCore.Qt.Horizontal)
         self.speed.setRange(1, 100)
-        self.speed.setValue(1)
+        self.speed.setValue(1)             # 1x: real time
         self.speed.setFixedWidth(220)
         self.speed.setTickPosition(QtWidgets.QSlider.TicksBelow)
         self.speed.setTickInterval(10)
         self.speed.valueChanged.connect(self._set_speed)
         tb.addWidget(self.speed)
         self.speed_label = QtWidgets.QLabel("1x")
-        self.speed_label.setFixedWidth(46)
+        self.speed_label.setFixedWidth(58)
         self.speed_label.setAlignment(QtCore.Qt.AlignCenter)
         self.speed_label.setFont(QtGui.QFont(MONO, 9))
         tb.addWidget(self.speed_label)
-        for name, mult in (("Slow", 1), ("Fast", 25), ("Max", 100)):
-            act(name, lambda _=False, m=mult: self.speed.setValue(m), None, f"Set speed to {mult}x")
+        # Named by what they do rather than by slider position: "25x" meant
+        # nothing when the knob was an event budget, and means the wrong thing
+        # now that it multiplies real time.
+        for name, mult, tip in (("1x", 1, "real time"),
+                                ("1 min/s", 60, "a minute of market a second"),
+                                ("1 hr/s", 3600, "an hour of market a second"),
+                                ("1 day/s", 86400, "a trading day a second")):
+            act(name, lambda _=False, m=mult: self.set_speed(m),
+                None, f"Replay at {name}: {tip}")
         tb.addSeparator()
         tb.addWidget(self._field("Clock"))
         self.mode = QtWidgets.QComboBox()
@@ -1651,11 +1682,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(f"clock mode: {text.lower()} - replay restarted", 4000)
         self._update_status()
 
+    def set_speed(self, mult):
+        """Replay at exactly this multiple of real time.
+
+        The slider quantises, so a preset moves the handle to the nearest notch
+        and then sets the exact speed -- pressing "1 min/s" should give 60x,
+        not the 57x the nearest notch happens to be.
+        """
+        self.speed.blockSignals(True)
+        self.speed.setValue(slider_for(mult))
+        self.speed.blockSignals(False)
+        self.clock.speed = float(mult)
+        self.speed_label.setText(fmt_speed(mult))
+
     def _set_speed(self, v):
-        # squared, so the top of the slider is 100,000 events/s and not 1,000:
-        # linear made "100x" crawl on a tick file of any real size
-        self.clock.speed = float(v) ** 2
-        self.speed_label.setText(f"{v}x")
+        # Squared, so one slider covers real time up to 10,000x -- a trading
+        # day in a couple of seconds -- without the bottom half being useless.
+        self.clock.speed = speed_of(v)
+        self.speed_label.setText(fmt_speed(self.clock.speed))
 
     def toggle(self):
         # markets, not chart windows: a market with no chart open still replays
@@ -1670,7 +1714,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def step_once(self):
         self.playing = False
         self.a_play.setText("Play")
-        self.clock.step()
+        self.clock.step(budget=1)      # one row per feed, whatever the speed
         for w in self.windows:
             w.refresh()
         self._update_status()
@@ -1681,19 +1725,24 @@ class MainWindow(QtWidgets.QMainWindow):
             w.refresh(force=True)
         self._update_status()
 
-    def _frame(self):
+    def _frame(self, dt=None):
+        # dt overrides the measured frame time, for tests that drive the loop
+        # faster than real time.  A stall needs no clamp: cap below limits the
+        # rows a frame may move, and a feed only moves its clock as far as the
+        # rows it actually consumed, so the replay falls behind instead of
+        # leaping.
         now = time.perf_counter()
-        dt_real = max(1e-6, now - self._last_frame)
+        dt_real = dt if dt else max(1e-6, now - self._last_frame)
         self._last_frame = now
         if not self.playing or not self.clock.feeds:
             return
         slot = 1.0 / self.fps
         t0 = time.perf_counter()
-        n = self.clock.step(max(1, min(self.clock.want(),
-                                       self._events // max(1, len(self.clock.feeds)))))
+        n = self.clock.step(dt_real,
+                            cap=max(1, self._events // max(1, len(self.clock.feeds))))
         step = time.perf_counter() - t0
         # Hold the data step to ~40% of the frame and leave the rest for drawing.
-        # Without this, "100x" on 500 markets asks for more events than any
+        # Without this, a high speed on 500 markets asks for more events than any
         # machine can move in 33 ms and every frame runs long.
         if step > slot * STEP_SHARE:
             self._events = max(64, int(self._events * 0.6))
@@ -1775,7 +1824,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._say(self.sim, f"{state:>7}   {label}  {fmt_time(self.clock.t)}   [{self.clock.mode}]")
         self._say(self.stats, f"{len(self.wmodel.feeds)} markets / {len(self.windows)} charts   "
                            f"{self.clock.events:,} events   {self._eps:,.0f} ev/s   "
-                           f"target {BASE_RATE * self.clock.speed:,.0f} ev/s ")
+                           f"{fmt_speed(self.clock.speed)} real time ")
 
 
 STYLE = f"""

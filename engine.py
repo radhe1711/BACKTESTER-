@@ -5,10 +5,11 @@ loader.mapped) and then memory-mapped, so replaying is slicing an array: there
 is no per-market prefetch buffer, no re-parse on Restart, and scroll-back goes
 all the way to the first row.  A market nobody is watching costs a file handle.
 
-The clock is event-paced, not wall-clock-paced: each frame it advances to the
-timestamp that delivers at most `budget` events to the busiest feed, so overnight
-and weekend gaps are skipped and tick data and daily bars replay at a usable
-speed through the same knob.
+The clock is wall-clock-paced: speed multiplies real time, so 1x replays one
+simulated second per real second and a one-minute candle takes a real minute to
+close.  Dead air -- an overnight, a weekend, a holiday -- is jumped rather than
+waited out, judged against each feed's own average spacing, so a quiet minute
+of ticks is still lived through while a shut market is not.
 """
 from __future__ import annotations
 
@@ -16,7 +17,10 @@ import numpy as np
 
 from loader import mapped
 
-BASE_RATE = 10.0          # events/second delivered to the busiest feed at 1x
+# A gap longer than this many times a feed's own average spacing is treated as
+# the market being shut, and is jumped rather than waited out.  Sitting through
+# a quiet minute is the point of 1x; sitting through a weekend is not.
+GAP_SKIP = 20.0
 TICK_KEYS = ("ts", "bid", "ask", "close", "vol", "price")
 BAR_KEYS = ("ts", "open", "high", "low", "close", "vol")
 
@@ -52,6 +56,11 @@ class Feed:
         self.n = int(meta["rows"])
         self.i = 0
         self.skipped = 0
+        self.t = None             # this feed's own simulated clock
+        # Average spacing between rows, used only to tell a quiet market from a
+        # shut one.  Two reads, whatever the file size.
+        span = float(self.ts[self.n - 1] - self.ts[0]) if self.n > 1 else 0.0
+        self.mean_gap = span / (self.n - 1) if self.n > 1 and span > 0 else 0.0
         self._span = 4096             # rows a cursor search may have to look at
         self._last_at, self._last = -1, {}
         self._day = self._day_base = None
@@ -256,6 +265,7 @@ class Feed:
 
     def reset(self):
         self.i = self.skipped = 0
+        self.t = None
         self._last_at, self._last = -1, {}
         self._day = self._day_base = None
         self._day_i = 0
@@ -318,6 +328,31 @@ class Feed:
         self.i = j
         return got
 
+    def advance(self, dsim, cap):
+        """Move this feed's clock dsim simulated seconds.  Returns events taken.
+
+        cap is the most rows one frame may take from this feed: a jump across a
+        dense patch would otherwise hand the frame millions of them.  When it
+        bites the clock falls behind real time, which is the honest answer to
+        "faster than this machine can go".
+        """
+        if self.i >= self.n:
+            return 0
+        nxt = float(self.ts[self.i])
+        if self.t is None:
+            self.t = nxt
+        target = self.t + dsim
+        if nxt > target:
+            # Nothing due yet.  Wait it out, unless the market is shut.
+            self.t = nxt if nxt - self.t > GAP_SKIP * self.mean_gap else target
+            return 0
+        ceiling = float(self.ts[min(self.i + max(1, cap), self.n) - 1])
+        if ceiling < target:
+            target = ceiling
+        got = self.consume(target)
+        self.t = target
+        return got
+
     def skip_to(self, until):
         """Fast-forward without counting it as delivered (a file joining late)."""
         j = self._upto(until)
@@ -338,7 +373,7 @@ class Clock:
     def __init__(self, fps=30.0, mode="independent"):
         self.feeds = []
         self.fps = float(fps)
-        self.speed = 1.0
+        self.speed = 1.0          # simulated seconds per real second; 1.0 is real time
         self.mode = mode
         self.t = None
         self.events = 0
@@ -373,14 +408,55 @@ class Clock:
     def done(self):
         return bool(self.feeds) and all(f.eof for f in self.feeds)
 
-    def want(self):
-        """Events per feed per frame the current speed asks for."""
-        return max(1, int(round(BASE_RATE * self.speed / self.fps)))
+    def step(self, dt=None, cap=None, budget=None):
+        """Advance the replay by one frame.  Returns events delivered.
 
-    def step(self, budget=None):
-        """Advance one frame.  Returns events delivered."""
-        if budget is None:
-            budget = self.want()
+        `dt` is real seconds since the last frame; the clock moves dt * speed
+        of simulated time.  `cap` is the most rows one feed may give up in a
+        frame, so a jump over a dense patch cannot blow the frame.
+
+        `budget` instead hands over exactly that many rows per feed and ignores
+        the clock entirely -- what Step and the tests use, where "one more
+        event" is the point and real time is not.
+        """
+        if budget is not None:
+            return self._by_events(budget)
+        dsim = max(0.0, float(dt or 0.0)) * self.speed
+        cap = int(cap) if cap else 1 << 30
+        if self.mode == "independent":
+            n = sum(f.advance(dsim, cap) for f in self.feeds)
+            live = [f.t for f in self.feeds if f.t is not None]
+            if live:
+                self.t = max(live)
+            self.events += n
+            return n
+        # Synced: one clock for everyone, so the dead-air test looks at the
+        # earliest event any feed still has.
+        nxt = [t for t in (f.next_ts() for f in self.feeds) if t is not None]
+        if not nxt:
+            return 0
+        soonest = min(nxt)
+        if self.t is None:
+            self.t = soonest
+        target = self.t + dsim
+        if soonest > target:
+            gap = max((f.mean_gap for f in self.feeds), default=0.0)
+            self.t = soonest if soonest - self.t > GAP_SKIP * gap else target
+            return 0
+        ceilings = [t for t in (f.target_ts(cap) for f in self.feeds) if t is not None]
+        if ceilings:
+            target = min(target, min(ceilings))
+        self.t = max(self.t, target)
+        n = sum(f.consume(self.t) for f in self.feeds)
+        self.events += n
+        return n
+
+    def _by_events(self, budget):
+        """Deliver `budget` rows per feed, ignoring the clock.
+
+        Each feed's own clock is moved to what it just delivered, so stepping
+        and then playing carries on from here rather than jumping.
+        """
         if self.mode == "independent":
             n, latest = 0, None
             for f in self.feeds:
@@ -388,6 +464,7 @@ class Clock:
                 if t is None:
                     continue
                 n += f.consume(t)
+                f.t = t
                 latest = t if latest is None else max(latest, t)
             if latest is not None:
                 self.t = latest
@@ -397,6 +474,9 @@ class Clock:
         if not targets:
             return 0
         self.t = max(self.t or -np.inf, min(targets))
-        n = sum(f.consume(self.t) for f in self.feeds)
+        n = 0
+        for f in self.feeds:
+            n += f.consume(self.t)
+            f.t = self.t
         self.events += n
         return n

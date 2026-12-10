@@ -14,15 +14,33 @@ qa = QtWidgets.QApplication([])
 A.style_app(qa)
 D = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data")
 files = sorted(f for f in glob.glob(os.path.join(D, "*")) if "BIG_1s" not in f)
+# The replay is paced by real time now, so a headless loop has to say how long
+# a frame took; otherwise 120 frames in 2 ms replay 2 ms of market.
+FRAME = 1.0 / 60
+
 w = A.MainWindow(); w.resize(1400, 860); w.show(); qa.processEvents(); w.timer.stop()
+
+
+def fill(rows=1_000_000):
+    """Hand every feed its whole file.
+
+    The frame loop's row budget adapts to the machine it is on, so counting on
+    it for a bar count makes this test flaky -- it passed under xvfb and failed
+    off-screen on the same commit.  The frame loops below still exercise the
+    real loop; this only guarantees the bars the assertions need.
+    """
+    w.clock.step(budget=rows)
+    qa.processEvents()
+
+
 w.load(files)
 while w._futures:
     w._drain(); qa.processEvents()
 assert len(w.wmodel.feeds) == len(files), (len(w.wmodel.feeds), len(files))
 assert len(w.windows) == len(files), "<=8 files should auto-chart"
-w.speed.setValue(40); w.playing = True
+w.set_speed(1e6); w.playing = True   # flat out: this test is about drawing, not pacing
 for _ in range(120):
-    w._frame(); qa.processEvents()
+    w._frame(FRAME); qa.processEvents()
 
 # watch list renders every column for every row
 m = w.wmodel
@@ -45,7 +63,7 @@ hidden = w.windows[-1]
 hidden.parentWidget().showMinimized(); qa.processEvents()
 seen = hidden._seen
 for _ in range(60):
-    w._frame(); qa.processEvents()
+    w._frame(FRAME); qa.processEvents()
 assert hidden._seen == seen, "minimised chart was still being repainted"
 
 # timeframe + view switching on a tick feed
@@ -65,7 +83,7 @@ assert w.clock.events > before
 w.restart()
 assert w.clock.events == 0 and all(f.count == 0 for f in w.wmodel.feeds)
 for _ in range(40):
-    w.playing = True; w._frame(); qa.processEvents()
+    w.playing = True; w._frame(FRAME); qa.processEvents()
 assert w.clock.events > 0, "replay dead after restart"
 
 # gpu toggle swaps the viewport -- but only where OpenGL actually works.  With
@@ -95,7 +113,7 @@ assert not asked, "Play opened the file dialog with markets already loaded"
 assert w.playing, "Play did not start the replay"
 before = w.clock.events
 for _ in range(40):
-    w._frame(); qa.processEvents()
+    w._frame(FRAME); qa.processEvents()
 assert w.clock.events > before, "nothing replayed with no charts open"
 w.pick_files = pick
 
@@ -103,7 +121,7 @@ w.pick_files = pick
 w.toggle_wall(); qa.processEvents()
 assert w.on_wall
 for _ in range(20):
-    w._frame(); qa.processEvents()
+    w._frame(FRAME); qa.processEvents()
 w.wall.update(); qa.processEvents()
 assert len(w.wall.cells) == len(w.wmodel.feeds), (len(w.wall.cells), len(w.wmodel.feeds))
 w._pick_from_wall(w.wall.cells[1][1]); qa.processEvents()
@@ -125,6 +143,7 @@ w.show_wall(False)
 w.load(files)
 while w._futures:
     w._drain(); qa.processEvents()
+fill()
 assert not w.windows, "past AUTO_CHART nothing should auto-chart"
 assert w.on_wall, "many markets did not open the wall"
 assert w.a_wall.text() == "Charts"
@@ -134,7 +153,7 @@ print(f"  {len(files)} files with AUTO_CHART=1 -> wall view")
 # event has to survive the window container to get here at all
 w.playing = True
 for _ in range(30):
-    w._frame(); qa.processEvents()
+    w._frame(FRAME); qa.processEvents()
 assert not w.windows
 QtTest.QTest.mouseDClick(w.wall, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier,
                          w.wall.cells[1][0].center())
@@ -146,7 +165,7 @@ print("  double-click on the wall opened its market")
 # both wall renderers lay out every market, and the raster one draws it
 w.playing = True                      # a market has no bars until the clock moves
 for _ in range(30):
-    w._frame(); qa.processEvents()
+    w._frame(FRAME); qa.processEvents()
 cols, rows, cw, ch, want, label, up, has = w.wall._layout(w.wmodel.feeds, 800, 600)
 assert has.all(), "a loaded market produced no points"
 assert np.isfinite(w.wall._xs[:, :want]).all()
@@ -301,16 +320,7 @@ assert abs(w.clock.fps - w.fps) < 1e-9, (w.clock.fps, w.fps)
 assert 24 <= w.fps <= 480, f"implausible frame rate {w.fps}"
 assert A.screen_fps(default=77.0) >= 24, "a driver reporting 0 must fall back"
 
-# and the replay speed must not follow the frame rate: the clock asks for
-# events a second, so a slower loop has to take bigger steps
-from engine import Clock as _Clock, BASE_RATE as _BR
-_want = _BR * 1000.0
-for _r in (30.0, 60.0, 144.0, 240.0):
-    _c = _Clock(fps=_r); _c.speed = 1000.0
-    _got = _c.want() * _r
-    assert abs(_got - _want) / _want < 0.02, f"{_r} Hz delivers {_got:.0f}/s, want {_want:.0f}"
-print(f"  frame rate {w.fps:.0f} Hz, timer {w.interval} ms, clock in step, "
-      f"speed independent of it")
+print(f"  frame rate {w.fps:.0f} Hz, timer {w.interval} ms, clock in step")
 
 # workspaces: save a session, tear it down, put it back
 import json as _json, tempfile as _tmp
