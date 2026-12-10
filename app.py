@@ -26,7 +26,7 @@ from PySide6 import QtCore, QtGui, QtOpenGL, QtWidgets
 from engine import BAR_KEYS, Clock, Feed
 import indicators as ta
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 FPS = int(os.environ.get("MARKET_REPLAY_FPS", "0"))     # 0 asks the screen
 WATCH_HZ = int(os.environ.get("MARKET_REPLAY_WATCH_HZ", "5"))  # readable, not smooth
