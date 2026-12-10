@@ -287,6 +287,34 @@ def test_bar_view_window_equals_the_whole_history():
         print(f"  {fn:22s} window == history at every start, {k:,} bars")
 
 
+def test_conversion_reports_progress():
+    """A first build must report rows as it goes, and say when it is done.
+
+    A 1 TB file is hours of one-pass conversion; without this the window has
+    nothing to show for any of it.
+    """
+    import shutil, loader as L
+    path = os.path.join(D, "EURUSD_ticks.csv")
+    shutil.rmtree(cache_dir(path), ignore_errors=True)
+    seen = []
+    old, L.PROGRESS_EVERY = L.PROGRESS_EVERY, 4096      # sample file is small
+    try:
+        meta, cols = mapped(path, seen.append)
+    finally:
+        L.PROGRESS_EVERY = old
+    assert len(seen) > 2, f"only {len(seen)} progress calls"
+    assert seen[-1] is None, "the last call must say finished"
+    rows = [x for x in seen if x is not None]
+    assert rows == sorted(rows) and rows[0] > 0, rows[:5]
+    assert rows[-1] <= meta["rows"], (rows[-1], meta["rows"])
+    # a cache that is already there is mapped, not rebuilt, so nothing reports
+    again = []
+    mapped(path, again.append)
+    assert again == [], f"a warm cache reported {len(again)} times"
+    print(f"  conversion reported {len(rows)} times up to {rows[-1]:,} rows, "
+          f"silent on reopen")
+
+
 if __name__ == "__main__":
     for fn in list(globals()):
         if fn.startswith("test_"):

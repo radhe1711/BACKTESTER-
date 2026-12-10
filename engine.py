@@ -42,9 +42,11 @@ class Window:
 class Feed:
     """One market: a cursor over its cached columns, plus bars for tick data."""
 
-    def __init__(self, path, tf=60.0):
+    def __init__(self, path, tf=60.0, progress=None):
         self.path = path
-        meta, self.c = mapped(path)
+        # progress(rows) while the cache is built, progress(None) when it is
+        # done; only ever fires on a file's first open.
+        meta, self.c = mapped(path, progress)
         self.name, self.kind, self.cols = meta["name"], meta["kind"], meta["cols"]
         self.ts = self.c["ts"]
         self.n = int(meta["rows"])
