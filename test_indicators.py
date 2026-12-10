@@ -98,4 +98,51 @@ check("a period longer than the data gives NaN, not an error",
 
 check("unknown names return nothing", I.compute("Nope", b, 14) == {})
 
+# -- the statistical set, against the definitions rather than against itself
+line = {k: np.arange(500, dtype="float64") * 0.25 + 10 for k in
+        ("open", "high", "low", "close")}
+line["vol"] = np.ones(500)
+check("regression slope of a straight line is its slope",
+      abs(I.compute("Linear Regression Slope", line, 30)["LRS 30"][-1] - 0.25) < 1e-9)
+check("regression R2 of a straight line is 1",
+      abs(I.compute("Linear Regression R2", line, 30)["R2 30"][-1] - 1) < 1e-9)
+check("efficiency ratio of a straight line is 1",
+      abs(I.compute("Efficiency Ratio", line, 30)["ER 30"][-1] - 1) < 1e-12)
+check("a straight line is never in drawdown",
+      abs(I.compute("Drawdown %", line, 30)["DD 30"][-1]) < 1e-12)
+check("percentile rank at a new high is 100",
+      abs(I.compute("Percentile Rank", line, 30)["PCTR 30"][-1] - 100) < 1e-9)
+
+# a slope must not depend on where the window happens to start
+shift = {k: v[137:] for k, v in line.items()}
+check("regression slope ignores the window offset",
+      abs(I.compute("Linear Regression Slope", shift, 30)["LRS 30"][-1]
+          - I.compute("Linear Regression Slope", line, 30)["LRS 30"][-1]) < 1e-9)
+
+z = I.compute("Z-Score", b, 20)["Z 20"][-1]
+w = c[-20:]
+check("Z-Score equals (close - mean) / stdev",
+      abs(z - (c[-1] - w.mean()) / w.std()) < 1e-9)
+
+check("drawdown is never positive",
+      np.nanmax(I.compute("Drawdown %", b, 60)["DD 60"]) <= 1e-12)
+check("percentile rank stays in 0..100",
+      np.nanmin(pr := I.compute("Percentile Rank", b, 60)["PCTR 60"]) >= 0
+      and np.nanmax(pr) <= 100)
+check("autocorrelation stays in -1..1",
+      np.nanmax(np.abs(I.compute("Return Autocorrelation", b, 60)["AC1 60"])) <= 1 + 1e-9)
+check("realized volatility is never negative",
+      np.nanmin(I.compute("Realized Volatility %", b, 20)["RV 20"]) >= 0)
+
+# a random walk is the definition of Hurst 0.5; allow for 4000 bars of noise
+h = np.nanmedian(I.compute("Hurst Exponent", b, 100)["HURST 100"])
+check(f"Hurst of a random walk is about 0.5 (got {h:.2f})", 0.35 < h < 0.65)
+
+# trending data must read higher than the same data shuffled
+tr = 100 + np.cumsum(np.abs(np.random.default_rng(1).normal(0.3, 0.05, 2000)))
+trend = {k: tr for k in ("open", "high", "low", "close")}
+trend["vol"] = np.ones(2000)
+check("Hurst reads higher on a trend than on a random walk",
+      np.nanmedian(I.compute("Hurst Exponent", trend, 100)["HURST 100"]) > h)
+
 print(f"\nall {ok} checks passed")

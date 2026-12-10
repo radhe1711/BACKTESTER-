@@ -424,15 +424,16 @@ class MarketWindow(QtWidgets.QWidget):
 
         # Oscillators cannot share the price axis -- RSI runs 0..100 against a
         # price in the thousands, so it would be a flat line on the floor.
-        # They get their own pane under the price, sharing its X range, and it
-        # stays hidden until something needs it.
-        self.osc_axis = TimeAxis(orientation="bottom")
-        self.osc = Chart(self.osc_axis)
-        self.osc_pi = style_plot(self.osc)
-        self.osc.setXLink(self.chart)
-        self.osc.hide()
+        # They cannot share one pane with each other either: Hurst lives in
+        # 0..1 and Drawdown in -10..0, and whichever has the smaller range
+        # flattens onto the edge.  So one pane each, under the price, all
+        # sharing its X range.
+        #
+        # shortcut: panes split the height evenly, so a dozen oscillators at
+        # once leaves each a sliver; give them a scroll area if anyone does it.
         self.inds = []                      # [(indicator name, period)]
         self._ind_curves = {}               # label -> (curve, PlotItem)
+        self._osc = {}                      # indicator name -> (Chart, PlotItem)
         self._ind_at, self._ind_key = 0.0, None
 
         lay = QtWidgets.QVBoxLayout(self)
@@ -440,7 +441,7 @@ class MarketWindow(QtWidgets.QWidget):
         lay.setSpacing(0)
         lay.addWidget(head)
         lay.addWidget(self.chart, 3)
-        lay.addWidget(self.osc, 1)
+        self._lay = lay
         self.setWindowTitle(os.path.basename(feed.path))
 
     # -- controls ------------------------------------------------------------
@@ -467,21 +468,59 @@ class MarketWindow(QtWidgets.QWidget):
         for curve, pane in self._ind_curves.values():
             pane.removeItem(curve)
         self._ind_curves = {}
-        self.osc.setVisible(any(ta.pane_of(n) == "osc" for n, _ in self.inds))
-        # Only one time axis should carry labels, and it has to be the bottom one.
-        self.chart.getPlotItem().getAxis("bottom").setStyle(
-            showValues=not self.osc.isVisible())
+        want = [n for n, _ in self.inds if ta.pane_of(n) == "osc"]
+        for name in list(self._osc):
+            if name not in want:
+                chart, _ = self._osc.pop(name)
+                self._lay.removeWidget(chart)
+                chart.setParent(None)
+                chart.deleteLater()
+        for name in want:
+            self._pane(name)
+        self._label_bottom_axis()
         self._ind_key = None            # redraw now, do not wait for IND_HZ
         self._dirty = True
         self.refresh(force=True)
 
-    def _curve(self, label, pane_name):
+    def _pane(self, name):
+        """The oscillator pane for one indicator, made the first time it shows."""
+        hit = self._osc.get(name)
+        if hit is None:
+            chart = Chart(TimeAxis(orientation="bottom"))
+            pi = style_plot(chart)
+            # Four unlabelled panes of squiggles are four riddles, so name the
+            # line inside its own pane.  Lives and dies with the pane, so
+            # nothing has to tidy entries up when indicators change.
+            pi.addLegend(offset=(6, 2), labelTextSize="7pt", labelTextColor=DIM,
+                         brush=pg.mkBrush(0, 0, 0, 0), pen=None)
+            pi.getAxis("left").setWidth(self.chart.getPlotItem().getAxis("left").width())
+            chart.setXLink(self.chart)
+            chart.setMouseEnabled(False, False)      # the price chart drives X
+            self._lay.addWidget(chart, 1)
+            self._osc[name] = hit = (chart, pi)
+        return hit
+
+    def _label_bottom_axis(self):
+        """Only the lowest pane carries times; the rest would repeat them."""
+        charts = [self.chart] + [c for _, (c, _) in
+                                 sorted(self._osc.items(), key=self._pane_order)]
+        for c in charts:
+            c.getPlotItem().getAxis("bottom").setStyle(showValues=c is charts[-1])
+
+    def _pane_order(self, item):
+        """Panes stack in the order the indicators were chosen."""
+        names = [n for n, _ in self.inds]
+        return names.index(item[0]) if item[0] in names else len(names)
+
+    def _curve(self, label, name):
         """The curve for one indicator line, made the first time it is drawn."""
         hit = self._ind_curves.get(label)
         if hit is None:
-            pane = self.osc_pi if pane_name == "osc" else self.chart.getPlotItem()
+            pane = (self._pane(name)[1] if ta.pane_of(name) == "osc"
+                    else self.chart.getPlotItem())
             colour = INDC[len(self._ind_curves) % len(INDC)]
-            curve = pane.plot(pen=pg.mkPen(colour, width=1))
+            curve = pane.plot(pen=pg.mkPen(colour, width=1),
+                              name=label if pane is not self.chart.getPlotItem() else None)
             curve.setDownsampling(auto=True, method="peak")
             self._ind_curves[label] = hit = (curve, pane)
         return hit[0]
@@ -549,7 +588,7 @@ class MarketWindow(QtWidgets.QWidget):
                    if k in bars else np.zeros(total - w)
                    for k in ("open", "high", "low", "close", "vol")}
             for label, series in ta.compute(name, sub, n).items():
-                self._curve(label, ta.pane_of(name)).setData(x, series[lo - w:])
+                self._curve(label, name).setData(x, series[lo - w:])
                 drawn.add(label)
         for label, (curve, _) in self._ind_curves.items():
             if label not in drawn:
@@ -610,7 +649,9 @@ class MarketWindow(QtWidgets.QWidget):
             cols = max(60, self.chart.viewport().width() // 3)    # >=3 px a candle
             self.candles.set_data(*bin_bars(x, o, h, l, cl, cols))
             hi_src = [h, l]
-            self.osc_axis.ts, self.osc_axis.i0 = b["ts"], w0
+            for chart, _ in self._osc.values():
+                ax = chart.getPlotItem().getAxis("bottom")
+                ax.ts, ax.i0 = b["ts"], w0
             self._draw_indicators(b, lo, hi, x, w0)
 
         if self.chart.follow and x.size:
