@@ -68,6 +68,9 @@ tick.
 
 | | |
 |---|---|
+| Ctrl+O | add data files; already-open files are not loaded twice |
+| Ctrl+Shift+O | open a saved workspace |
+| Ctrl+S | save the current workspace |
 | Space | play / pause |
 | S | one frame |
 | R | rewind every market |
@@ -85,6 +88,17 @@ tick.
 | Tile / Cascade | arrange the chart windows |
 | Close Charts / Clear | close the charts / drop every market |
 | GPU | draw the charts through OpenGL (off by default - see below) |
+
+## Workspaces
+
+**Save Workspace** (`Ctrl+S`) writes a `.mrw` file holding the open files, the
+shared indicator set, the replay speed, the clock mode, and every chart's own
+timeframe, view, Follow state and indicators. **Open Workspace**
+(`Ctrl+Shift+O`) closes the charts and puts all of it back.
+
+It is plain JSON, so it is readable and editable, and it stores paths rather
+than data. A file that has moved since is reported by name and the rest of the
+workspace still opens.
 
 ## Indicators
 
@@ -142,7 +156,8 @@ chart to **Candles**, because there is nothing for it to read otherwise.
 They are computed over what is on screen plus a run-up, not the whole file, so
 the cost follows the window and not the size of the data. They also refresh at
 10 Hz rather than with every frame -- seven of them cost 2.8 ms to compute and
-all twenty cost 10.6 ms, against a 6.9 ms frame at 144 fps, and they move far
+all twenty cost 10.6 ms, against a 6.9 ms frame on a 144 Hz screen, and they
+move far
 too slowly to be worth a frame each. `MARKET_REPLAY_IND_HZ` changes that rate.
 
 ## Data
@@ -199,10 +214,15 @@ files, 408 million rows, 19.1 GB**, every market replaying at once on a laptop
 | open after that | **1.1 s**, 141 MB resident |
 | Restart all 499 | **41 ms** |
 
-**Frame rate.** The loop runs at 144 Hz (`MARKET_REPLAY_FPS` to change it) and
-what matters is how often the markets are actually redrawn, so every number
+**Frame rate.** The loop runs at the screen's own refresh rate -- 60 Hz on
+most panels, 144 on a fast one -- because frames the screen never shows are
+data stepping and chart painting thrown away. `MARKET_REPLAY_FPS` overrides
+it. The replay speed does not depend on the rate: the clock asks for events a
+second, so a slower loop takes bigger steps.
+
+What matters is how often the markets are actually redrawn, so every number
 below is measured repaints a second with a live timer, not loop iterations.
-499 NIFTY markets replaying at 100x in a 1600x900 window:
+499 NIFTY markets replaying at 100x in a 1600x900 window, on a 144 Hz screen:
 
 | what is on screen | repaints/s |
 |---|---|
@@ -231,7 +251,7 @@ Four things got it there, each measured before and after:
 | | was | now |
 |---|---|---|
 | wall repaint rate (it rode the watch list's tick) | 5/s | every frame |
-| frame timer | 30 Hz | 144 Hz |
+| frame timer | 30 Hz | the screen's rate |
 | one chart refresh (a QPainter call per candle, into a QPicture) | 2.32 ms | **0.20 ms** |
 | wall paint, 1000 markets (per-market python, then QPainter) | 11.4 ms | **1.9 ms** |
 

@@ -293,4 +293,77 @@ if tickw is not None:
     print(f"  panned window: {tickw.axis.ts.size} of {total} bars, axis labels unchanged")
     tickw.follow.setChecked(True); tickw._changed(); qa.processEvents()
 
+# one frame rate everywhere: timer, clock and frame budget must agree, or the
+# budget throttles against a rate the timer never keeps
+assert w.timer.interval() == w.interval, (w.timer.interval(), w.interval)
+assert abs(1000.0 / w.fps - w.interval) < 1e-9, (w.fps, w.interval)
+assert abs(w.clock.fps - w.fps) < 1e-9, (w.clock.fps, w.fps)
+assert 24 <= w.fps <= 480, f"implausible frame rate {w.fps}"
+assert A.screen_fps(default=77.0) >= 24, "a driver reporting 0 must fall back"
+
+# and the replay speed must not follow the frame rate: the clock asks for
+# events a second, so a slower loop has to take bigger steps
+from engine import Clock as _Clock, BASE_RATE as _BR
+_want = _BR * 1000.0
+for _r in (30.0, 60.0, 144.0, 240.0):
+    _c = _Clock(fps=_r); _c.speed = 1000.0
+    _got = _c.want() * _r
+    assert abs(_got - _want) / _want < 0.02, f"{_r} Hz delivers {_got:.0f}/s, want {_want:.0f}"
+print(f"  frame rate {w.fps:.0f} Hz, timer {w.interval} ms, clock in step, "
+      f"speed independent of it")
+
+# workspaces: save a session, tear it down, put it back
+import json as _json, tempfile as _tmp
+ws_path = os.path.join(_tmp.mkdtemp(), "session.mrw")
+mw = w.windows[0]
+mw.tf.setCurrentText("5m")
+mw.set_indicators([("EMA", 50), ("Hurst Exponent", 100)])
+mw.follow.setChecked(False); mw._changed()
+w.indicators = [("SMA", 20)]
+w.speed.setValue(37)
+qa.processEvents()
+
+saved = {"version": 1, "files": [f.path for f in w.wmodel.feeds],
+         "indicators": [list(x) for x in w.indicators], "speed": w.speed.value(),
+         "mode": w.mode.currentText(), "wall": w.on_wall,
+         "charts": [{"path": x.feed.path, "tf": A.TIMEFRAMES[x.tf.currentIndex()][1],
+                     "view": x.view.currentText(), "follow": x.follow.isChecked(),
+                     "indicators": [list(i) for i in x.inds]} for x in w.windows]}
+with open(ws_path, "w") as fh:
+    _json.dump(saved, fh)
+want_charts = len(saved["charts"])
+
+w.mdi.closeAllSubWindows()
+w.indicators = []
+w.speed.setValue(1)
+qa.processEvents()
+assert not w.windows, "charts should be gone"
+
+w.open_workspace(ws_path)
+while w._futures:
+    w._drain(); qa.processEvents()
+qa.processEvents()
+assert len(w.windows) == want_charts, (len(w.windows), want_charts)
+assert w.speed.value() == 37, w.speed.value()
+assert w.indicators == [("SMA", 20)], w.indicators
+back = next(x for x in w.windows if x.feed.path == mw.feed.path)
+assert back.tf.currentText() == "5m", back.tf.currentText()
+assert back.inds == [("EMA", 50), ("Hurst Exponent", 100)], back.inds
+assert not back.follow.isChecked(), "Follow was saved off"
+
+# reopening the same files must not duplicate the watch list
+before = len(w.wmodel.feeds)
+w.load([f.path for f in w.wmodel.feeds])
+while w._futures:
+    w._drain(); qa.processEvents()
+assert len(w.wmodel.feeds) == before, (len(w.wmodel.feeds), before)
+
+# a workspace naming files that have gone must warn, not crash
+missing = os.path.join(os.path.dirname(ws_path), "gone.mrw")
+with open(missing, "w") as fh:
+    _json.dump({"version": 1, "files": ["/nowhere/at/all.csv"], "charts": []}, fh)
+QtWidgets.QMessageBox.warning = staticmethod(lambda *a, **k: None)
+w.open_workspace(missing)
+print(f"  workspace: {want_charts} charts restored with timeframe, indicators and follow")
+
 print(chr(10) + "all checks passed")
