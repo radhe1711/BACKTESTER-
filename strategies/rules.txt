@@ -1,0 +1,14 @@
+# Rules for the tester.  Every line is "key = value".
+# A # starts a comment.  Spaces and underscores in a key are the same.
+# Delete a line to use its default.  You can type these straight into the
+# rules box instead of keeping a file.
+
+capital      = 100000      # starting equity
+size         = 10%         # per trade: a percent of equity, or a fixed quantity
+stop loss    = 1%          # percent from entry; 0 is none
+take profit  = 2%          # percent from entry; 0 is none
+max drawdown = 25%         # trading stops for good when this is hit; 0 is none
+commission   = 0.02%       # percent of the traded value, each side
+slippage     = 0.01%       # percent of the price, each side, always against you
+long only    = no          # yes to refuse short signals
+max trades   = 0           # stop after this many trades; 0 is no limit

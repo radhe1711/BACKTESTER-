@@ -222,6 +222,18 @@ class Feed:
                 out["high"][-1], out["low"][-1] = np.nanmax(p), np.nanmin(p)
         return out
 
+    def all_bars(self):
+        """Every bar in the file, not only the ones the replay has reached.
+
+        bar_view stops at the cursor, which is what a chart wants.  The
+        tester wants the whole series, and wants it without moving the
+        cursor, so that a run leaves the replay where the user left it.
+        """
+        if self.kind != "tick":
+            return {x: (np.asarray(self.c[x]) if x in self.c
+                        else np.full(self.n, np.nan)) for x in BAR_KEYS}
+        return {x: np.asarray(self._bars[x]) for x in BAR_KEYS}
+
     def set_tf(self, tf):
         self.tf = float(tf)
         self._build_bars()

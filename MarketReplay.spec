@@ -56,7 +56,9 @@ a = Analysis(
     ["app.py"],
     pathex=[],
     binaries=[],
-    datas=[("marketreplay.ico", ".")],
+    # The example strategy ships too: the Tester tells people to copy it,
+    # and an installed copy has no source tree to copy it from.
+    datas=[("marketreplay.ico", "."), ("strategies", "strategies")],
     hiddenimports=["pyarrow.lib", "pyarrow._csv", "pyarrow._json", "pyarrow._feather"],
     hookspath=[],
     runtime_hooks=[],
