@@ -4,6 +4,7 @@ Checks the three things a backtest can quietly get wrong -- look-ahead, the
 fill price, and the arithmetic of a metric -- on bars built here, where every
 number is worked out by hand first.
 """
+import datetime as dt
 import os
 import sys
 
@@ -318,6 +319,40 @@ assert m["max_dd_abs"] == 75.0, m["max_dd_abs"]
 assert m["dd_seconds"] == 180.0, m["dd_seconds"]
 assert m["dd_recovered"] is True
 assert m["final_equity"] == 1250.0 and m["return_pct"] == 25.0
+
+# A trade that came out at exactly zero is neither a win nor a loss, so it
+# breaks a losing run rather than extending it.  The streak used to be the
+# longest run of "not a win", so -5, 0, -5 said three -- longer than the two
+# losses printed above it, and wrong twice over, because the two losses are
+# not even consecutive.
+flat = T.Result({"capital": 1000.0})
+flat.trades = [{"pnl": q, "fee": 0.0, "exit_ts": T0} for q in (-5.0, 0.0, -5.0)]
+flat.ts = T0 + 60.0 * np.arange(4)
+flat.equity = np.full(4, 1000.0)
+fm = T.metrics(flat)
+assert (fm["trades"], fm["wins"], fm["losses"]) == (3, 0, 2), fm
+assert fm["loss_streak"] == 1, fm["loss_streak"]
+assert fm["win_streak"] == 0, fm["win_streak"]
+# three losses in a row is a streak of three, so the count still works
+flat.trades = [{"pnl": -5.0, "fee": 0.0, "exit_ts": T0} for _ in range(3)]
+assert T.metrics(flat)["loss_streak"] == 3
+print("  a break-even trade counts as neither, and breaks a losing run")
+
+# _longest_run reads the change points rather than walking the array (0.005 s
+# against 0.186 s on a 3.7 M-bar drawdown mask).  Check it against the plain
+# definition, which is what it replaced, on random masks.
+rng = np.random.default_rng(2)
+for _ in range(300):
+    mask = rng.random(int(rng.integers(0, 60))) < rng.random()
+    best = best_at = at = run = 0
+    for k, x in enumerate(mask):
+        run = run + 1 if x else 0
+        if run == 1:
+            at = k
+        if run > best:
+            best, best_at = run, at
+    assert T._longest_run(mask) == (best, best_at), mask.astype(int).tolist()
+print("  longest-run agrees with the plain definition on 300 random masks")
 # two winners closed in the 09:00 hour, one in 10:00: 09 wins, 2 of 3 is 67%
 assert m["win_hour"] == 9 and abs(m["win_hour_share"] - 200.0 / 3) < 1e-9, m["win_hour"]
 assert m["loss_hour"] == 3 and abs(m["loss_hour_share"] - 200.0 / 3) < 1e-9, m["loss_hour"]
@@ -363,6 +398,19 @@ curve = T.equity_csv(res)
 assert curve.startswith("time,equity\n")
 assert len(curve.strip().splitlines()) == res.ts.size + 1
 assert len(T.equity_csv(res, every=3).strip().splitlines()) == (res.ts.size + 2) // 3 + 1
+# The UI writes the rows straight to the file rather than building the whole
+# CSV first: on a 3,700,000-bar curve that is 2.79 s and 10 MB against 7.42 s
+# and 424 MB, on the window's own thread.  Both must say the same thing.
+import types
+assert isinstance(T.trade_rows(res), types.GeneratorType)
+assert isinstance(T.equity_rows(res), types.GeneratorType)
+assert "".join(T.trade_rows(res)) == log
+assert "".join(T.equity_rows(res)) == curve
+assert "".join(T.equity_rows(res, every=3)) == T.equity_csv(res, every=3)
+# and the block formatter must give the same stamp the per-row one did
+assert T._stamps([T0, T0 + 0.9, 0.0, -86400.0]) == [
+    dt.datetime.fromtimestamp(float(x), dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    for x in (T0, T0 + 0.9, 0.0, -86400.0)]
 print(f"  {len(lines) - 1} trades and {res.ts.size} equity rows, with UTC times")
 
 

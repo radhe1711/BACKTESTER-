@@ -299,7 +299,8 @@ too slowly to be worth a frame each. `MARKET_REPLAY_IND_HZ` changes that rate.
 ## Data
 
 Any of CSV, TSV, Parquet, Feather/Arrow, JSON/JSONL, Excel, plain or `.gz` /
-`.zst` compressed. Columns are matched by name, so MT5 exports (`<DATE>`,
+`.zst` compressed. Excel means `.xlsx` and `.xlsm`; `.xls` also needs `xlrd`
+and `.ods` needs `odfpy`, and the loader says which one to install. Columns are matched by name, so MT5 exports (`<DATE>`,
 `<TIME>`, `<BID>`, `<ASK>`), yfinance (`Date,Open,High,Low,Close,Volume`),
 Binance, NSE and most vendor layouts load as-is. Headerless CSV falls back to
 column order. Timestamps may be real datetimes, strings, epoch

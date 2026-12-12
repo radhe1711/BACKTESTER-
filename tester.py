@@ -333,19 +333,20 @@ def _hour_mode(stamps):
 
 
 def _longest_run(flags):
-    """Length of the longest True run, and where it starts."""
-    best = run_len = 0
-    best_at = at = 0
-    for k, f in enumerate(flags):
-        if f:
-            if not run_len:
-                at = k
-            run_len += 1
-            if run_len > best:
-                best, best_at = run_len, at
-        else:
-            run_len = 0
-    return best, best_at
+    """Length of the longest True run, and where it starts.
+
+    Off the change points rather than one element at a time: the drawdown mask
+    is as long as the run, and on 3,700,000 bars that is 0.005 s against
+    0.186 s for the same answer.  argmax keeps the first of equal runs, which
+    is what the loop did.
+    """
+    f = np.asarray(flags, dtype=bool)
+    if not f.size or not f.any():
+        return 0, 0
+    edge = np.flatnonzero(np.diff(np.concatenate(([False], f, [False]))))
+    starts, ends = edge[::2], edge[1::2]
+    k = int((ends - starts).argmax())
+    return int(ends[k] - starts[k]), int(starts[k])
 
 
 def metrics(res):
@@ -387,10 +388,14 @@ def metrics(res):
             if sd > 0 and gap > 0:
                 m["sharpe"] = float(r.mean() / sd * np.sqrt(YEAR / gap))
 
+    # The same test the wins and losses counts use.  The streak used to be the
+    # longest run of "not a win", so a trade that came out at exactly zero was
+    # in neither count yet still extended the losing streak: three trades of
+    # -5, 0, -5 reported 2 losses and a losing streak of 3.
     exits = np.array([x["exit_ts"] for x in t]) if t else np.empty(0)
-    won = np.array([x["pnl"] > 0 for x in t], dtype=bool) if t else np.zeros(0, bool)
+    won, lost = pnl > 0, pnl < 0
     m["win_hour"], m["win_hour_share"] = _hour_mode(exits[won])
-    m["loss_hour"], m["loss_hour_share"] = _hour_mode(exits[~won])
+    m["loss_hour"], m["loss_hour_share"] = _hour_mode(exits[lost])
 
     # Drawdown: deepest fall from a peak, and the longest wait to get back.
     m["max_dd_pct"] = m["max_dd_abs"] = 0.0
@@ -410,7 +415,7 @@ def metrics(res):
             m["dd_recovered"] = bool(at + span < eq.size)
 
     m["win_streak"], _ = _longest_run(won)
-    m["loss_streak"], _ = _longest_run(~won if t else won)
+    m["loss_streak"], _ = _longest_run(lost)
     return m
 
 
@@ -459,31 +464,65 @@ def report_rows(m):
     ]
 
 
-def _stamp(t):
-    return dt.datetime.fromtimestamp(float(t), dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+BLOCK = 1 << 16          # rows whose stamps are formatted in one go
+
+
+def _stamps(ts):
+    """UTC stamps for a block of epoch seconds, formatted all at once.
+
+    datetime.fromtimestamp().strftime() costs about 2 us a row, which was most
+    of what saving a long curve cost.  Measured on a 3,700,000-bar equity
+    curve, writing the same 118 MB file:
+
+        the whole CSV as one string   7.42 s   +424 MB
+        a block at a time, with this  2.79 s    +10 MB
+
+    so the rows are yielded rather than collected, and the caller writelines
+    them straight to the file.
+    """
+    # floor, not the cast's own truncation towards zero: that put a negative
+    # fractional second a second late (-0.5 read as 1970-01-01 00:00:00 where
+    # strftime says 1969-12-31 23:59:59).  One pass a block, and the stamps
+    # then match the old per-row formula on every input.
+    return [s.replace("T", " ") for s in
+            np.floor(np.asarray(ts, dtype="float64")).astype("datetime64[s]").astype(str)]
+
+
+def trade_rows(res):
+    """The trade log, oldest first, times in UTC, a row at a time."""
+    yield ("no,side,entry_time,exit_time,entry,exit,quantity,pnl,pnl_pct,"
+           "fee,bars_held,exit_reason,equity_after\n")
+    trades = res.trades
+    for a in range(0, len(trades), BLOCK):
+        block = trades[a:a + BLOCK]
+        ins = _stamps([x["entry_ts"] for x in block])
+        outs = _stamps([x["exit_ts"] for x in block])
+        for k, (t, into, outof) in enumerate(zip(block, ins, outs), a + 1):
+            yield (f"{k},{t['side']},{into},{outof},"
+                   f"{t['entry']:.10g},{t['exit']:.10g},{t['qty']:.10g},{t['pnl']:.10g},"
+                   f"{t['pnl_pct']:.6g},{t['fee']:.10g},{t['bars']},{t['reason']},"
+                   f"{t['equity']:.10g}\n")
+
+
+def equity_rows(res, every=1):
+    """The equity curve, one row a bar.  `every` thins it for a huge run."""
+    yield "time,equity\n"
+    every = max(1, int(every))
+    ts, eq = res.ts[::every], res.equity[::every]
+    for a in range(0, ts.size, BLOCK):
+        b = min(a + BLOCK, ts.size)
+        for stamp, v in zip(_stamps(ts[a:b]), eq[a:b]):
+            yield f"{stamp},{v:.10g}\n"
 
 
 def trade_csv(res):
-    """The trade log, newest last, times in UTC."""
-    head = ("no,side,entry_time,exit_time,entry,exit,quantity,pnl,pnl_pct,"
-            "fee,bars_held,exit_reason,equity_after\n")
-    rows = [head]
-    for k, t in enumerate(res.trades, 1):
-        rows.append(f"{k},{t['side']},{_stamp(t['entry_ts'])},{_stamp(t['exit_ts'])},"
-                    f"{t['entry']:.10g},{t['exit']:.10g},{t['qty']:.10g},{t['pnl']:.10g},"
-                    f"{t['pnl_pct']:.6g},{t['fee']:.10g},{t['bars']},{t['reason']},"
-                    f"{t['equity']:.10g}\n")
-    return "".join(rows)
+    """The whole trade log as one string.  The UI streams trade_rows instead."""
+    return "".join(trade_rows(res))
 
 
 def equity_csv(res, every=1):
-    """The equity curve, one row a bar.  `every` thins it for a huge run."""
-    every = max(1, int(every))
-    rows = ["time,equity\n"]
-    ts, eq = res.ts, res.equity
-    for i in range(0, ts.size, every):
-        rows.append(f"{_stamp(ts[i])},{eq[i]:.10g}\n")
-    return "".join(rows)
+    """The whole equity curve as one string.  The UI streams equity_rows."""
+    return "".join(equity_rows(res, every))
 
 
 def main(argv):
@@ -498,7 +537,7 @@ def main(argv):
     for a in it:
         if a in ("--rules", "-r"):
             try:
-                rules_text = open(next(it)).read()
+                rules_text = open(next(it), encoding="utf-8").read()
             except StopIteration:
                 print("--rules needs a file")
                 return 2

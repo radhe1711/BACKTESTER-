@@ -34,6 +34,10 @@ FPS = int(os.environ.get("MARKET_REPLAY_FPS", "0"))     # 0 asks the screen
 WATCH_HZ = int(os.environ.get("MARKET_REPLAY_WATCH_HZ", "5"))  # readable, not smooth
 IND_HZ = int(os.environ.get("MARKET_REPLAY_IND_HZ", "10"))     # indicators move slowly
 AUTO_CHART = 8    # open this many files as charts; past that, watch list only
+# An indicator period is bars of run-up: WARMUP(n) is 15n, and the chart reads
+# the drawn window plus that.  Bound it, or a .mrw naming a period of a million
+# drags the whole file into every repaint.
+IND_PERIOD_MAX = 5000
 STEP_SHARE = 0.22     # share of a frame the data step may use ...
 PAINT_SHARE = 0.75    # ... and the share drawing may use. Measured separately:
                       # one budget for both let the data step starve the charts.
@@ -343,7 +347,7 @@ class IndicatorDialog(QtWidgets.QDialog):
             box = QtWidgets.QCheckBox(name)
             box.setChecked(name in have)
             spin = QtWidgets.QSpinBox()
-            spin.setRange(1, 5000)
+            spin.setRange(1, IND_PERIOD_MAX)
             spin.setValue(have.get(name, ta.default_period(name)))
             spin.setToolTip("Period, in bars of the chart's timeframe.")
             where = QtWidgets.QLabel("own pane" if ta.pane_of(name) == "osc" else "on price")
@@ -384,6 +388,27 @@ class IndicatorDialog(QtWidgets.QDialog):
         return dlg.picked()
 
 
+def ind_specs(raw):
+    """[(name, period)] out of a workspace's list, dropping anything malformed.
+
+    A .mrw is plain JSON and the README says to edit it, so a typo has to be
+    dropped rather than end the restore: "indicators": [5] used to raise
+    TypeError ("object of type 'int' has no len()") after the charts had
+    already been closed, and PySide6 only prints that -- a double-clicked app
+    has no console, so the charts vanished and nothing said why.
+    """
+    out = []
+    for x in raw if isinstance(raw, list) else ():
+        if not (isinstance(x, (list, tuple)) and len(x) == 2 and isinstance(x[0], str)):
+            continue
+        try:
+            n = int(x[1])
+        except (TypeError, ValueError):
+            continue
+        out.append((x[0], max(1, min(IND_PERIOD_MAX, n))))
+    return out
+
+
 class TesterDialog(QtWidgets.QDialog):
     """Pick a strategy file, a market, and the rules to trade it under.
 
@@ -398,6 +423,7 @@ class TesterDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.setWindowTitle("Tester -- run a strategy on a market")
         self.feeds = list(feeds)
+        self.fn = None            # the loaded signal(), set by _check on OK
 
         self.strategy = QtWidgets.QLineEdit()
         self.strategy.setPlaceholderText("a .py file with a signal(bars, pos) function")
@@ -485,14 +511,20 @@ class TesterDialog(QtWidgets.QDialog):
     def _load_rules(self, path):
         if path and os.path.isfile(path):
             try:
-                self.rules.setPlainText(open(path).read())
-            except OSError as exc:
+                self.rules.setPlainText(open(path, encoding="utf-8").read())
+            # UnicodeDecodeError is a ValueError, not an OSError: a UTF-8 rules
+            # file with a non-English comment used to leave the box empty and
+            # say nothing.
+            except (OSError, ValueError) as exc:
                 QtWidgets.QMessageBox.warning(self, "Rules file", str(exc))
 
     def _check(self):
         """Refuse to start on a file or a rule that cannot work, and say why."""
         try:
-            bt.load_strategy(self.strategy.text().strip())
+            # Keep what this loads.  Importing runs the file, and open_tester
+            # used to import it a second time, so anything the strategy does at
+            # module level -- a print, a log, loading a model -- happened twice.
+            self.fn = bt.load_strategy(self.strategy.text().strip())
             _, unknown = bt.parse_rules(self.rules.toPlainText())
         except bt.StrategyError as exc:
             QtWidgets.QMessageBox.warning(self, "Cannot run this", str(exc))
@@ -510,7 +542,8 @@ class TesterDialog(QtWidgets.QDialog):
         i = self.market.currentIndex()
         feed = self.feeds[i]
         tf = TIMEFRAMES[self.tf.currentIndex()][1] if feed.kind == "tick" else feed.tf
-        return self.strategy.text().strip(), self.rules.toPlainText(), feed, float(tf)
+        return (self.strategy.text().strip(), self.fn,
+                self.rules.toPlainText(), feed, float(tf))
 
 
 class TesterReport(QtWidgets.QDialog):
@@ -585,16 +618,22 @@ class TesterReport(QtWidgets.QDialog):
         lay.addWidget(buttons)
         self.resize(1000, 480)
 
-    def _save(self, what, suggest, text):
-        """Ask where it goes, then write it. The user picks the folder."""
+    def _save(self, what, suggest, rows):
+        """Ask where it goes, then write it. The user picks the folder.
+
+        `rows` is an iterator, not a string: building the whole CSV first cost
+        7.42 s and 424 MB on a 3,700,000-bar curve, on this thread, with the
+        window frozen for all of it.  Streaming the same file is 2.79 s and
+        10 MB.
+        """
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self, f"Save {what}", os.path.join(os.path.expanduser("~"), suggest),
             "CSV (*.csv);;All files (*)")
         if not path:
             return
         try:
-            with open(path, "w", newline="") as fh:
-                fh.write(text)
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                fh.writelines(rows)
         except OSError as exc:
             QtWidgets.QMessageBox.warning(self, f"Save {what}", str(exc))
             return
@@ -604,11 +643,11 @@ class TesterReport(QtWidgets.QDialog):
 
     def save_trades(self):
         stem = re.sub(r"[^A-Za-z0-9_.-]", "_", self.res.market)
-        self._save("trade log", f"{stem}_trades.csv", bt.trade_csv(self.res))
+        self._save("trade log", f"{stem}_trades.csv", bt.trade_rows(self.res))
 
     def save_equity(self):
         stem = re.sub(r"[^A-Za-z0-9_.-]", "_", self.res.market)
-        self._save("equity curve", f"{stem}_equity.csv", bt.equity_csv(self.res))
+        self._save("equity curve", f"{stem}_equity.csv", bt.equity_rows(self.res))
 
 
 class MarketWindow(QtWidgets.QWidget):
@@ -1786,7 +1825,7 @@ class MainWindow(QtWidgets.QMainWindow):
                        for w in self.windows],
         }
         try:
-            with open(path, "w") as fh:
+            with open(path, "w", encoding="utf-8") as fh:
                 json.dump(ws, fh, indent=1)
         except OSError as exc:
             QtWidgets.QMessageBox.warning(self, "Save workspace", str(exc))
@@ -1801,13 +1840,19 @@ class MainWindow(QtWidgets.QMainWindow):
                 self, "Open workspace", os.path.expanduser("~"), self.WS_FILTER)
         if not path:
             return
+        # Everything that can refuse the file happens before anything is torn
+        # down.  closeAllSubWindows used to run first, so a typo in the JSON
+        # raised on the next line and left the charts closed and nothing
+        # restored, with no message.
         try:
-            with open(path) as fh:
+            with open(path, encoding="utf-8") as fh:
                 ws = json.load(fh)
             if not isinstance(ws, dict):
                 raise ValueError("not a workspace file")
             files = [p for p in ws.get("files", []) if isinstance(p, str)]
-        except (OSError, ValueError) as exc:
+            inds = ind_specs(ws.get("indicators"))
+            speed = max(1, min(100, int(ws.get("speed", 1) or 1)))
+        except (OSError, ValueError, TypeError) as exc:
             QtWidgets.QMessageBox.warning(self, "Open workspace", str(exc))
             return
         gone = [p for p in files if not os.path.exists(p)]
@@ -1817,8 +1862,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self, "Open workspace", "None of this workspace's files are still there.")
             return
         self.mdi.closeAllSubWindows()
-        self.indicators = [tuple(x) for x in ws.get("indicators", []) if len(x) == 2]
-        self.speed.setValue(max(1, min(100, int(ws.get("speed", 1) or 1))))
+        self.indicators = inds
+        self.speed.setValue(speed)
         if ws.get("mode") in [self.mode.itemText(i) for i in range(self.mode.count())]:
             self.mode.setCurrentText(ws["mode"])
         self._restore = ws
@@ -1835,7 +1880,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         by_path = {os.path.abspath(f.path): f for f in self.wmodel.feeds}
         opened = 0
-        for spec in ws.get("charts", []):
+        charts = ws.get("charts")
+        for spec in charts if isinstance(charts, list) else ():
+            if not isinstance(spec, dict):
+                continue
             feed = by_path.get(os.path.abspath(str(spec.get("path", ""))))
             if feed is None:
                 continue
@@ -1851,8 +1899,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 win.view.setCurrentText(spec["view"])
             win.follow.setChecked(bool(spec.get("follow", True)))
             win._changed()
-            inds = [tuple(x) for x in spec.get("indicators", []) if len(x) == 2]
-            win.set_indicators(inds or self.indicators)
+            win.set_indicators(ind_specs(spec.get("indicators")) or self.indicators)
         if opened:
             self.mdi.tileSubWindows()
         elif ws.get("wall"):
@@ -1963,13 +2010,20 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(
                 self, "Tester", "A run is already going. Wait for it to finish.")
             return
+        # One pool does conversions and runs both.  Opening 499 files queues 499
+        # jobs, so a run submitted next waits for every one of them -- while the
+        # status bar said TESTING, because that branch comes first.
+        if self._futures:
+            QtWidgets.QMessageBox.information(
+                self, "Tester", "Files are still loading. Wait for them to finish, "
+                "then run the strategy.")
+            return
         charted = {id(w.feed): TIMEFRAMES[w.tf.currentIndex()][1] for w in self.windows}
         dlg = TesterDialog(self, self.wmodel.feeds, lambda f: charted.get(id(f)))
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return
-        strategy_path, rules_text, feed, tf = dlg.picked()
+        strategy_path, strategy, rules_text, feed, tf = dlg.picked()
         try:
-            strategy = bt.load_strategy(strategy_path)
             rules, _ = bt.parse_rules(rules_text)
         except bt.StrategyError as exc:
             QtWidgets.QMessageBox.warning(self, "Tester", str(exc))

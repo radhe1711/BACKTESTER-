@@ -374,12 +374,83 @@ with open(missing, "w") as fh:
     _json.dump({"version": 1, "files": ["/nowhere/at/all.csv"], "charts": []}, fh)
 QtWidgets.QMessageBox.warning = staticmethod(lambda *a, **k: None)
 w.open_workspace(missing)
+
+# A .mrw is JSON the README says to edit, so a typo in it must never raise.
+# open_workspace used to crash after closeAllSubWindows had already run, which
+# left the charts shut and nothing restored -- and PySide6 only prints the
+# traceback, which a double-clicked app has no console for.
+w.open_workspace(ws_path)
+for _ in range(2000):
+    w._drain(); qa.processEvents()
+    if not w._futures:
+        break
+good = w.wmodel.feeds[0].path
+intact = (len(w.windows), list(w.indicators), w.speed.value())
+assert intact[0] and intact[1], "nothing to protect: the good workspace restored nothing"
+
+
+def reopen(obj):
+    """Write obj as a .mrw, open it, and settle.  Must not raise."""
+    bad = os.path.join(os.path.dirname(ws_path), "bad.mrw")
+    with open(bad, "w") as fh:
+        _json.dump(obj, fh)
+    w.open_workspace(bad)
+    for _ in range(2000):
+        w._drain(); qa.processEvents()
+        if not w._futures:
+            break
+
+
+# Nothing in these can be read, so they must warn and leave the session alone.
+for name, broken in (("speed is not a number", {"files": [good], "speed": "fast"}),
+                     ("the file is not an object", [1, 2, 3])):
+    reopen(broken)
+    assert (len(w.windows), list(w.indicators), w.speed.value()) == intact, name
+
+# These are readable once the malformed parts are dropped, so they apply -- with
+# the bad parts gone rather than the whole restore lost.
+for name, broken in (("indicators is a number", {"files": [good], "indicators": [5]}),
+                     ("charts holds a string", {"files": [good], "charts": ["oops"]}),
+                     ("a chart's indicators is a number",
+                      {"files": [good], "charts": [{"path": good, "indicators": [7]}]})):
+    reopen(broken)
+    assert w.indicators == [], name
+    assert all(isinstance(n, str) and 1 <= k <= A.IND_PERIOD_MAX
+               for n, k in w.indicators), name
+    assert 1 <= w.speed.value() <= 100, name
+print("  workspace: two unreadable files warn, three malformed ones drop the bad part")
+
+# put the good session back for what follows
+w.open_workspace(ws_path)
+for _ in range(2000):
+    w._drain(); qa.processEvents()
+    if not w._futures:
+        break
+assert (len(w.windows), list(w.indicators), w.speed.value()) == intact, "restore after the bad ones"
+
+# a period from a .mrw has to stay inside what the dialog allows: WARMUP(n) is
+# 15n bars of run-up, so a million would drag the whole file into every repaint
+assert A.ind_specs([["SMA", 10 ** 9]]) == [("SMA", A.IND_PERIOD_MAX)]
+assert A.ind_specs([["SMA", 0]]) == [("SMA", 1)]
+assert A.ind_specs("not a list") == [] and A.ind_specs(None) == []
 print(f"  workspace: {want_charts} charts restored with timeframe, indicators and follow")
 
 # -- the tester ---------------------------------------------------------------
 # The dialog is modal, so the run is driven the way open_tester drives it:
 # submit to the pool, then let the timer slot pick it up.
 import tester as bt
+
+# One pool converts files and runs strategies both, so a run started during an
+# import was job 500 of 500 and waited for every file -- while the status bar
+# said TESTING, because that branch comes first.  Refuse it instead.
+told = []
+QtWidgets.QMessageBox.information = staticmethod(lambda *a, **k: told.append(a[-1]))
+w._futures = [("not-really-loading.csv", None)]
+w.open_tester()
+assert w._test is None, "a run must not start while files are loading"
+assert told and "loading" in told[-1], told
+w._futures = []
+print("  tester: refused while files are still loading")
 
 tw = next(m for m in w.windows if m.feed.kind == "tick")
 tw.view.setCurrentText("Candles")
@@ -392,15 +463,34 @@ assert dlg.market.count() == len(w.wmodel.feeds)
 dlg.strategy.setText(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "strategies", "sma_cross.py"))
 dlg.rules.setPlainText("capital = 100000\nsize = 20%")
-_, rules_text, feed, tf = dlg.picked()
+_, _, rules_text, feed, tf = dlg.picked()
 assert tf == 60.0, tf
 # a bar file cannot be rebucketed, so its timeframe box must be locked
 for i, f in enumerate(w.wmodel.feeds):
     dlg.market.setCurrentIndex(i)
     assert dlg.tf.isEnabled() == (f.kind == "tick"), f.name
+# OK loads the strategy once and hands the function over, so open_tester has
+# no reason to import the file again.  A strategy that prints, writes a log or
+# loads a model at module level would otherwise do it twice per run.
+dlg._check()
+strategy = dlg.picked()[1]
+assert callable(strategy), "OK must hand over the loaded signal()"
+
+counted = os.path.join(_tmp.mkdtemp(), "counted.py")
+marks = counted + ".runs"
+open(counted, "w").write("open(%r, 'a').write('x')\n"
+                         "def signal(bars, pos):\n    return 0\n" % marks)
+probe = A.TesterDialog(w, w.wmodel.feeds, lambda f: 60)
+probe.strategy.setText(counted)
+probe.rules.setPlainText("")
+probe._check()
+assert callable(probe.picked()[1])
+ran = open(marks).read()
+assert ran == "x", f"the strategy file ran {len(ran)} times, want 1"
+print(f"  the strategy file is imported once per run, not twice")
+probe.deleteLater()
 dlg.deleteLater()
 
-strategy = bt.load_strategy(dlg.strategy.text())
 rules, unknown = bt.parse_rules(rules_text)
 assert not unknown
 if w._pool is None:
