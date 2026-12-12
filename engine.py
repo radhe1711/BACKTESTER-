@@ -75,6 +75,7 @@ class Feed:
                        ("ts", "open", "high", "low", "close", "vol", "i")}
                       if meta.get("base_rows") else None)
         self._bars = self._starts = None
+        self._spread = self._spread_tf = None
         self._build_bars()
         self.bars = Window(self._bars if self.kind == "tick" else self.c, self._bar_count)
 
@@ -213,20 +214,54 @@ class Feed:
                 out["high"][-1], out["low"][-1] = np.nanmax(p), np.nanmin(p)
         return out
 
+    def bar_spread(self):
+        """Ask minus bid at each bar's opening tick, or None without quotes.
+
+        The cached price column is the mid of bid and ask, so a backtest run
+        off these bars fills at a price nobody ever traded at: half a spread
+        better than the truth on the way in, and again on the way out.  On a
+        currency pair that is one pip wide, that is about ten of the quote
+        currency a round turn on a 100,000-unit position, so the backtester has
+        to be able to charge it rather than fill at a price nobody quoted.
+
+        `_starts` already holds the tick index each bar opened at, so this is
+        one gather and no change to what is on disk.  Built when it is asked
+        for rather than in _build_bars: a chart never wants it, and on a long
+        tick file the gather walks pages across the whole file.
+        """
+        if not self.has_quotes or self._starts is None or not len(self._starts):
+            return None
+        if self._spread_tf == self.tf and self._spread is not None:
+            return self._spread
+        at = np.asarray(self._starts, dtype="int64")
+        sp = (np.asarray(self.c["ask"])[at] - np.asarray(self.c["bid"])[at]).astype("float64")
+        # A missing or crossed quote is not a spread; charging a negative one
+        # would pay the trader for crossing it.
+        self._spread = np.where(np.isfinite(sp) & (sp > 0.0), sp, 0.0)
+        self._spread_tf = self.tf
+        return self._spread
+
     def all_bars(self):
         """Every bar in the file, not only the ones the replay has reached.
 
         bar_view stops at the cursor, which is what a chart wants.  The
         tester wants the whole series, and wants it without moving the
         cursor, so that a run leaves the replay where the user left it.
+        Carries `spread` as well when the file has bid and ask, so that a run
+        pays what the quotes say rather than filling at the mid.
         """
         if self.kind != "tick":
             return {x: (np.asarray(self.c[x]) if x in self.c
                         else np.full(self.n, np.nan)) for x in BAR_KEYS}
-        return {x: np.asarray(self._bars[x]) for x in BAR_KEYS}
+        out = {x: np.asarray(self._bars[x]) for x in BAR_KEYS}
+        sp = self.bar_spread()
+        if sp is not None:
+            out["spread"] = sp
+        return out
 
     def set_tf(self, tf):
         self.tf = float(tf)
+        self._spread = self._spread_tf = None
         self._build_bars()
 
     # -- cursor --------------------------------------------------------------

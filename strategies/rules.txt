@@ -12,3 +12,22 @@ commission   = 0.02%       # percent of the traded value, each side
 slippage     = 0.01%       # percent of the price, each side, always against you
 long only    = no          # yes to refuse short signals
 max trades   = 0           # stop after this many trades; 0 is no limit
+
+# What a fill really costs.  A file with bid and ask charges its own spread and
+# ignores this line; a bar file has no quotes, so say what the spread was.
+spread       = 0           # price units, or a percent of the price; half each side
+
+# Size in lots instead of a percent of equity, and a cap on what one position
+# may be worth.  The cap shrinks the size to fit rather than skipping the trade.
+lot size     = 0           # units in one lot, so `size = 1 lot` works; 0 is none
+max exposure = 0           # percent of equity one position may be worth; 0 is none
+
+# For a pair whose profit is not in the account's currency, USDJPY and such.
+pnl currency = quote       # quote, or base to divide the profit by the exit price
+
+# When a fill may happen, and what to do about a hole in the data.
+exit at close  = no        # yes closes every position at the close of its own bar
+max gap        = 0         # bars; a wider hole cancels the order and closes out
+# no trade     = 00:00-05:00 Asia/Kolkata   # refuse a fill in these hours
+
+report timezone = UTC      # zone for the report's hours and the saved CSV

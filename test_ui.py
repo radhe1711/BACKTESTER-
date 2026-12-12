@@ -480,15 +480,54 @@ counted = os.path.join(_tmp.mkdtemp(), "counted.py")
 marks = counted + ".runs"
 open(counted, "w").write("open(%r, 'a').write('x')\n"
                          "def signal(bars, pos):\n    return 0\n" % marks)
-probe = A.TesterDialog(w, w.wmodel.feeds, lambda f: 60)
-probe.strategy.setText(counted)
-probe.rules.setPlainText("")
-probe._check()
-assert callable(probe.picked()[1])
-ran = open(marks).read()
-assert ran == "x", f"the strategy file ran {len(ran)} times, want 1"
-print(f"  the strategy file is imported once per run, not twice")
+# A run on the untouched rules is the mistake that cost a whole 10-year
+# backtest: every trade sized at "100% of 100,000" on an account that was
+# really 10 M.  Nothing on screen said so, so now it asks.
+asked = []
+_was_q = QtWidgets.QMessageBox.question
+QtWidgets.QMessageBox.question = staticmethod(
+    lambda *a, **k: (asked.append(a[-1]), QtWidgets.QMessageBox.Yes)[1])
+try:
+    probe = A.TesterDialog(w, w.wmodel.feeds, lambda f: 60)
+    probe.strategy.setText(counted)
+    probe.rules.setPlainText("")
+    probe._check()
+    assert callable(probe.picked()[1])
+    ran = open(marks).read()
+    assert ran == "x", f"the strategy file ran {len(ran)} times, want 1"
+    print("  the strategy file is imported once per run, not twice")
+    assert asked and "defaults" in asked[-1], asked
+    assert "100,000.00" in asked[-1] and "100%" in asked[-1], asked[-1]
+    print("  tester: an untouched rules box is queried before the run")
+
+    # The same box, but the strategy carries its own RULES.  They are used, so
+    # that a strategy which only makes sense at one size cannot be run at the
+    # default one by forgetting to type it.
+    owned = os.path.join(_tmp.mkdtemp(), "owned.py")
+    open(owned, "w").write('RULES = """capital = 5000000\nsize = 2 lots\n'
+                           'lot size = 100000\n"""\n'
+                           "def signal(bars, pos):\n    return 0\n")
+    asked.clear()
+    own = A.TesterDialog(w, w.wmodel.feeds, lambda f: 60)
+    own.strategy.setText(owned)
+    own._check()                      # the box is still the untouched template
+    got = bt.parse_rules(own.picked()[2])[0]
+    assert (got["capital"], got["size"], got["lot size"]) == (5000000.0, "2 lots", 100000.0), got
+    assert not asked, "the strategy's own rules are not the defaults, so nothing to ask"
+    print("  tester: a RULES block in the strategy fills the rules box")
+
+    # Typed rules win: the block is a default, not a lock.
+    typed = A.TesterDialog(w, w.wmodel.feeds, lambda f: 60)
+    typed.strategy.setText(owned)
+    typed.rules.setPlainText("capital = 123456")
+    typed._check()
+    assert bt.parse_rules(typed.picked()[2])[0]["capital"] == 123456.0
+    print("  tester: a typed rule beats the strategy's own")
+finally:
+    QtWidgets.QMessageBox.question = _was_q
 probe.deleteLater()
+own.deleteLater()
+typed.deleteLater()
 dlg.deleteLater()
 
 rules, unknown = bt.parse_rules(rules_text)
