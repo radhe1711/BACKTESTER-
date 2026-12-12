@@ -9,7 +9,8 @@ Three deliberately small pieces:
   would not have known yet.
 
 Nothing here imports Qt, so the whole thing runs and is tested without a
-screen.  `python tester.py strategy.py rules.txt data.csv` prints the report.
+screen.  `python tester.py STRATEGY.py DATA [TIMEFRAME-SECONDS]
+[--rules RULES.txt]` prints the report; `-h` spells the arguments out.
 """
 import datetime as dt
 import importlib.util
