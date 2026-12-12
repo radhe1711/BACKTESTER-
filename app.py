@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import functools
 import json
 import os
+import re
 import sys
 import time
 import warnings
@@ -24,6 +25,7 @@ warnings.filterwarnings("ignore", "All-NaN slice", RuntimeWarning)
 from PySide6 import QtCore, QtGui, QtOpenGL, QtWidgets
 
 from engine import BAR_KEYS, Clock, Feed
+import tester as bt
 import indicators as ta
 
 __version__ = "0.4.0"
@@ -116,6 +118,14 @@ def fmt_time(t, with_ms=True):
         return "--"
     d = dt.datetime.fromtimestamp(float(t), dt.timezone.utc)
     return d.strftime("%Y-%m-%d %H:%M:%S" + (".%f" if with_ms else ""))[: 23 if with_ms else 19]
+
+
+def fmt_tf(seconds):
+    """The name the TF box uses for this bar size, or just the seconds."""
+    for name, secs in TIMEFRAMES:
+        if abs(secs - seconds) < 1e-9:
+            return name
+    return f"{seconds:g}s"
 
 
 def digits_for(px):
@@ -374,6 +384,233 @@ class IndicatorDialog(QtWidgets.QDialog):
         return dlg.picked()
 
 
+class TesterDialog(QtWidgets.QDialog):
+    """Pick a strategy file, a market, and the rules to trade it under.
+
+    The rules can come from a file or be typed here; the file just fills the
+    box, so what you see is always what runs.
+    """
+
+    STRATEGY_FILTER = "Python strategy (*.py);;All files (*)"
+    RULES_FILTER = "Rules (*.txt *.rules *.cfg *.ini);;All files (*)"
+
+    def __init__(self, parent, feeds, tf_of):
+        super().__init__(parent)
+        self.setWindowTitle("Tester -- run a strategy on a market")
+        self.feeds = list(feeds)
+
+        self.strategy = QtWidgets.QLineEdit()
+        self.strategy.setPlaceholderText("a .py file with a signal(bars, pos) function")
+        self.rules_path = QtWidgets.QLineEdit()
+        self.rules_path.setPlaceholderText("optional -- or just type the rules below")
+        self.rules = QtWidgets.QPlainTextEdit()
+        self.rules.setFont(QtGui.QFont(MONO, 9))
+        self.rules.setPlainText(self.template())
+        self.rules.setMinimumHeight(190)
+        # One rule a line, so a wrapped line reads as two rules.  Scroll instead.
+        self.rules.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+
+        self.market = QtWidgets.QComboBox()
+        for f in self.feeds:
+            self.market.addItem(f"{f.name}   ({os.path.basename(f.path)})")
+        self.tf = QtWidgets.QComboBox()
+        self.tf.addItems([n for n, _ in TIMEFRAMES])
+        self.market.currentIndexChanged.connect(self._market_changed)
+        self._tf_of = tf_of
+        self._market_changed(0)
+
+        def browse(line, caption, filt):
+            def go():
+                path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                    self, caption, os.path.dirname(line.text()) or os.path.expanduser("~"), filt)
+                if path:
+                    line.setText(path)
+            return go
+
+        def picker(line, caption, filt):
+            btn = QtWidgets.QPushButton("Browse...")
+            btn.clicked.connect(browse(line, caption, filt))
+            row = QtWidgets.QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(line, 1)
+            row.addWidget(btn)
+            box = QtWidgets.QWidget()
+            box.setLayout(row)
+            return box
+
+        self.rules_path.textChanged.connect(self._load_rules)
+
+        form = QtWidgets.QFormLayout()
+        form.setHorizontalSpacing(12)
+        form.addRow("Strategy file", picker(self.strategy, "Strategy file", self.STRATEGY_FILTER))
+        form.addRow("Rules file", picker(self.rules_path, "Rules file", self.RULES_FILTER))
+        form.addRow("Market", self.market)
+        form.addRow("Timeframe", self.tf)
+        form.addRow("Rules", self.rules)
+
+        help_text = "   ".join(f"{k}" for k, _, _ in bt.RULES)
+        tip = QtWidgets.QLabel("Rules you can set:  " + help_text +
+                               "\nA signal on a bar is filled at the next bar's open. "
+                               "Times are UTC.")
+        tip.setObjectName("field")
+        tip.setWordWrap(True)
+
+        self.buttons = QtWidgets.QDialogButtonBox(
+            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        self.buttons.button(QtWidgets.QDialogButtonBox.Ok).setText("Run")
+        self.buttons.accepted.connect(self._check)
+        self.buttons.rejected.connect(self.reject)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addWidget(tip)
+        lay.addWidget(self.buttons)
+        self.setMinimumWidth(560)
+
+    @staticmethod
+    def template():
+        return ("# Rules. One per line, key = value. Delete a line for its default.\n"
+                + "\n".join(f"{k:<13}= {v}{'':<4}# {why}" for k, v, why in bt.RULES))
+
+    def _market_changed(self, i):
+        feed = self.feeds[i] if 0 <= i < len(self.feeds) else None
+        if feed is None:
+            return
+        # A bar file has the timeframe its rows have; only ticks can be rebucketed.
+        self.tf.setEnabled(feed.kind == "tick")
+        want = self._tf_of(feed) or feed.tf
+        near = min(TIMEFRAMES, key=lambda nv: abs(nv[1] - want))
+        self.tf.setCurrentText(near[0])
+
+    def _load_rules(self, path):
+        if path and os.path.isfile(path):
+            try:
+                self.rules.setPlainText(open(path).read())
+            except OSError as exc:
+                QtWidgets.QMessageBox.warning(self, "Rules file", str(exc))
+
+    def _check(self):
+        """Refuse to start on a file or a rule that cannot work, and say why."""
+        try:
+            bt.load_strategy(self.strategy.text().strip())
+            _, unknown = bt.parse_rules(self.rules.toPlainText())
+        except bt.StrategyError as exc:
+            QtWidgets.QMessageBox.warning(self, "Cannot run this", str(exc))
+            return
+        if unknown:
+            keys = "\n".join(f"  {k}" for k in unknown[:8])
+            if QtWidgets.QMessageBox.question(
+                    self, "Unknown rules",
+                    f"These lines are not rules and will be ignored:\n\n{keys}\n\nRun anyway?"
+                    ) != QtWidgets.QMessageBox.Yes:
+                return
+        self.accept()
+
+    def picked(self):
+        i = self.market.currentIndex()
+        feed = self.feeds[i]
+        tf = TIMEFRAMES[self.tf.currentIndex()][1] if feed.kind == "tick" else feed.tf
+        return self.strategy.text().strip(), self.rules.toPlainText(), feed, float(tf)
+
+
+class TesterReport(QtWidgets.QDialog):
+    """What the run did: the numbers, the equity curve, and the two downloads."""
+
+    PLOT_POINTS = 4000     # a curve of 2 M points costs a frame and reads the same
+
+    def __init__(self, parent, res, title):
+        super().__init__(parent)
+        self.res = res
+        self.setWindowTitle(f"Tester -- {title}")
+
+        head = QtWidgets.QLabel(
+            f"{res.market}   {fmt_tf(res.tf)}   {res.bars:,} bars   "
+            f"{len(res.trades):,} trades   "
+            f"run in {res.seconds:.2f}s ({res.bars / max(res.seconds, 1e-9):,.0f} bars/s)")
+        head.setObjectName("symbol")
+
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(18)
+        grid.setVerticalSpacing(3)
+        mono = QtGui.QFont(MONO, 9)
+        for row, (label, text) in enumerate(bt.report_rows(bt.metrics(res))):
+            name = QtWidgets.QLabel(label)
+            name.setObjectName("field")
+            val = QtWidgets.QLabel(text)
+            val.setFont(mono)
+            val.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+            grid.addWidget(name, row, 0)
+            grid.addWidget(val, row, 1)
+        grid.setColumnStretch(1, 1)
+        numbers = QtWidgets.QWidget()
+        numbers.setLayout(grid)
+
+        axis = TimeAxis(orientation="bottom")
+        axis.ts, axis.i0 = res.ts, 0
+        curve = Chart(axis)
+        curve.follow = False
+        style_plot(curve)
+        step = max(1, res.ts.size // self.PLOT_POINTS)
+        x = np.arange(0, res.ts.size, step, dtype="float64")
+        curve.getPlotItem().plot(x, res.equity[::step],
+                                 pen=pg.mkPen(ACCENT, width=1))
+        curve.getPlotItem().addLine(y=float(res.rules["capital"]),
+                                    pen=pg.mkPen(DIM, width=1, style=QtCore.Qt.DashLine))
+        curve.getPlotItem().getViewBox().setMouseEnabled(True, True)
+        curve.setMinimumHeight(220)
+
+        split = QtWidgets.QHBoxLayout()
+        split.addWidget(numbers)
+        split.addWidget(curve, 1)
+
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+        buttons.rejected.connect(self.reject)
+        for text, slot in (("Save trade log...", self.save_trades),
+                           ("Save equity curve...", self.save_equity)):
+            b = buttons.addButton(text, QtWidgets.QDialogButtonBox.ActionRole)
+            b.clicked.connect(slot)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.addWidget(head)
+        if res.note:
+            warn = QtWidgets.QLabel(res.note)
+            warn.setWordWrap(True)
+            warn.setStyleSheet(f"color:{ACCENT};")
+            lay.addWidget(warn)
+        if not res.trades:
+            lay.addWidget(QtWidgets.QLabel(
+                "No trades. The strategy never asked for a position, or every "
+                "signal was refused by a rule."))
+        lay.addLayout(split, 1)
+        lay.addWidget(buttons)
+        self.resize(1000, 480)
+
+    def _save(self, what, suggest, text):
+        """Ask where it goes, then write it. The user picks the folder."""
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, f"Save {what}", os.path.join(os.path.expanduser("~"), suggest),
+            "CSV (*.csv);;All files (*)")
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="") as fh:
+                fh.write(text)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(self, f"Save {what}", str(exc))
+            return
+        owner = self.parent()
+        if hasattr(owner, "stats"):
+            owner._say(owner.stats, f"saved {os.path.basename(path)}")
+
+    def save_trades(self):
+        stem = re.sub(r"[^A-Za-z0-9_.-]", "_", self.res.market)
+        self._save("trade log", f"{stem}_trades.csv", bt.trade_csv(self.res))
+
+    def save_equity(self):
+        stem = re.sub(r"[^A-Za-z0-9_.-]", "_", self.res.market)
+        self._save("equity curve", f"{stem}_equity.csv", bt.equity_csv(self.res))
+
+
 class MarketWindow(QtWidgets.QWidget):
     def __init__(self, feed: Feed, on_close):
         super().__init__()
@@ -455,6 +692,21 @@ class MarketWindow(QtWidgets.QWidget):
         }
         for c in self.curves.values():
             c.setDownsampling(auto=True, method="peak")
+        # Where the tester's trades happened, drawn only as far as the replay
+        # has got, so at any speed they arrive with the bars they happened on.
+        self.trades = None          # the run's trades, or None
+        self.trade_tf = 0.0         # the timeframe they were found on
+        self._mk = {}
+        self._mk_at = {}
+        self._marks = {}
+        for key, sym, colour, size in (("buy", "t1", ACCENT, 11), ("sell", "t", ACCENT, 11),
+                                       ("win", "o", UP, 8), ("loss", "o", DOWN, 8)):
+            it = pg.ScatterPlotItem(symbol=sym, size=size, pxMode=True,
+                                    brush=pg.mkBrush(colour), pen=pg.mkPen(None))
+            it.setZValue(20)
+            pi.addItem(it)
+            self._marks[key] = it
+
         self.mark = pg.InfiniteLine(angle=0, movable=False,
                                     pen=pg.mkPen(MARK, width=1, style=QtCore.Qt.DashLine),
                                     label="", labelOpts={"position": 0.015, "color": ON_ACCENT,
@@ -521,6 +773,68 @@ class MarketWindow(QtWidgets.QWidget):
         self._ind_key = None            # redraw now, do not wait for IND_HZ
         self._dirty = True
         self.refresh(force=True)
+
+    def set_trades(self, res):
+        """Mark a tester run on this chart.  None clears the marks."""
+        self.trades = res.trades if res is not None and res.trades else None
+        self.trade_tf = float(res.tf) if res is not None else 0.0
+        if self.trades:
+            # one array each, built once, so a frame only slices them
+            self._mk = {
+                "in_i": np.array([t["entry_i"] for t in self.trades], dtype="int64"),
+                "in_px": np.array([t["entry"] for t in self.trades]),
+                "out_i": np.array([t["exit_i"] for t in self.trades], dtype="int64"),
+                "out_px": np.array([t["exit"] for t in self.trades]),
+                "long": np.array([t["side"] == "long" for t in self.trades]),
+                "won": np.array([t["pnl"] > 0 for t in self.trades]),
+            }
+            self._mk["short"] = ~self._mk["long"]
+            self._mk["lost"] = ~self._mk["won"]
+        self._mk_at = {}
+        self._dirty = True
+        self.refresh(force=True)
+
+    def _draw_trades(self, lo, hi):
+        """The entries and exits inside the drawn window, and nothing else."""
+        on = (self.trades and self.view.currentText() != "Quotes"
+              and abs(self.feed.tf - self.trade_tf) < 1e-9)
+        if not on:
+            if self._mk_at:
+                for it in self._marks.values():
+                    it.setData([], [])
+                self._mk_at = {}
+            return
+        m = self._mk
+        # Two measurements shaped this.  Trades come out in time order, so both
+        # index arrays rise and the drawn window is a slice: searchsorted costs
+        # 0.001 ms against 0.034 ms for a mask over all 45,000 of them.  But
+        # the real cost was setData, 0.087 ms an item and 0.32 ms a frame for
+        # the four, redrawing marks that had not moved.  Each item now redraws
+        # only when its own slice changes.  Measured on 90,000 bars:
+        #
+        #                              window still   window moving a bar a frame
+        #   2,047 trades (an SMA cross)    0.007 ms              0.016 ms
+        #   44,999 trades (one per 2 bars) 0.009 ms              0.166 ms
+        #
+        # against a 6.94 ms frame on a 144 Hz screen.  In the replay, where the
+        # window advances on its own, the marks cost +0.02 ms a frame at 100x
+        # and only show up at 1 day/s (+1.73 ms), where every slice changes
+        # every frame and the chart alone already costs 7.6 ms.
+        for key, idx, px, pick in (("buy", m["in_i"], m["in_px"], m["long"]),
+                                   ("sell", m["in_i"], m["in_px"], m["short"]),
+                                   ("win", m["out_i"], m["out_px"], m["won"]),
+                                   ("loss", m["out_i"], m["out_px"], m["lost"])):
+            lof, hif = np.searchsorted(idx, (lo, hi))
+            at = (int(lof), int(hif))
+            if self._mk_at.get(key) == at:
+                continue
+            self._mk_at[key] = at
+            if lof == hif:
+                self._marks[key].setData([], [])
+                continue
+            keep = pick[lof:hif]
+            self._marks[key].setData(idx[lof:hif][keep].astype("float64"),
+                                     px[lof:hif][keep])
 
     def _pane(self, name):
         """The oscillator pane for one indicator, made the first time it shows."""
@@ -673,6 +987,7 @@ class MarketWindow(QtWidgets.QWidget):
             hi_src = [cut("bid"), cut("ask"), last]
             total = t.n
             self._draw_indicators({}, lo, 0, x)   # indicators need bars, not quotes
+            self._draw_trades(0, 0)               # trades are on bars too
         else:
             total = f.bar_count
             lo, hi = self._window(total, n_show)
@@ -693,6 +1008,7 @@ class MarketWindow(QtWidgets.QWidget):
                 ax = chart.getPlotItem().getAxis("bottom")
                 ax.ts, ax.i0 = b["ts"], w0
             self._draw_indicators(b, lo, hi, x, w0)
+            self._draw_trades(lo, hi)
 
         if self.chart.follow and x.size:
             vb = self.chart.getPlotItem().getViewBox()
@@ -1224,6 +1540,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # assignment of one key is atomic under the GIL and the status bar is
         # the only reader, so this needs no lock.
         self._converting = {}
+        self._test = None          # (future, feed, tf) while a tester run is on
+        self._test_at = (0, 0)     # bars done, bars total
+        self._test_stop = False
         self._failed = []
         self._auto_chart = True
         self._watch_due = 0.0
@@ -1248,6 +1567,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._to_chart = []
         self.charter = QtCore.QTimer(self)
         self.charter.timeout.connect(self._chart_some)
+        self.testing = QtCore.QTimer(self)
+        self.testing.timeout.connect(self._drain_test)
         self.setStyleSheet(STYLE)
 
         self.timer = QtCore.QTimer(self)
@@ -1312,6 +1633,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "Reopen a saved set of files, charts and indicators")
         act("Save Workspace...", self.save_workspace, "Ctrl+S",
             "Save the open files, their charts and the indicators")
+        act("Tester...", self.open_tester, "Ctrl+T",
+            "Run a strategy file on one market and report what it did")
         tb.addSeparator()
         self.a_play = act("Play", self.toggle, "Space", "Start / pause the replay")
         tb.widgetForAction(self.a_play).setProperty("primary", True)
@@ -1629,6 +1952,92 @@ class MainWindow(QtWidgets.QMainWindow):
         for w in self.windows:
             w.set_indicators(picked)
 
+    # -- tester --------------------------------------------------------------
+    def open_tester(self):
+        """Ask for a strategy and rules, then run it on one market."""
+        if not self.wmodel.feeds:
+            QtWidgets.QMessageBox.information(
+                self, "Tester", "Open a data file first (Ctrl+O), then run a strategy on it.")
+            return
+        if self._test is not None:
+            QtWidgets.QMessageBox.information(
+                self, "Tester", "A run is already going. Wait for it to finish.")
+            return
+        charted = {id(w.feed): TIMEFRAMES[w.tf.currentIndex()][1] for w in self.windows}
+        dlg = TesterDialog(self, self.wmodel.feeds, lambda f: charted.get(id(f)))
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        strategy_path, rules_text, feed, tf = dlg.picked()
+        try:
+            strategy = bt.load_strategy(strategy_path)
+            rules, _ = bt.parse_rules(rules_text)
+        except bt.StrategyError as exc:
+            QtWidgets.QMessageBox.warning(self, "Tester", str(exc))
+            return
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=min(16, (os.cpu_count() or 4)))
+        # Off the UI thread: the loop is the user's own Python, and a long file
+        # would freeze the window for as long as it takes.
+        self._test_at = (0, 0)
+        self._test_stop = False
+        fut = self._pool.submit(self._run_test, feed, tf, strategy, rules, strategy_path)
+        self._test = (fut, feed, tf)
+        self.testing.start(100)
+        self._update_status()
+
+    def closeEvent(self, ev):
+        # Stop a run first: its thread is not a daemon, so quitting would wait
+        # for it -- 20 seconds on a 5 M-bar file.
+        self._test_stop = True
+        super().closeEvent(ev)
+
+    def _run_test(self, feed, tf, strategy, rules, strategy_path):
+        """The run itself, on a worker thread.  Touches no widget."""
+        def said(i, n):
+            self._test_at = (i, n)
+            return not self._test_stop
+        # The chart's own feed is shared with the replay, so a run must not
+        # retimeframe it under the user.  Read the bars from a feed of its own.
+        own = feed if abs(feed.tf - tf) < 1e-9 else Feed(feed.path, tf=tf)
+        res = bt.run(own.all_bars(), strategy, rules, progress=said)
+        res.tf, res.market = float(tf), feed.name
+        res.strategy = os.path.basename(strategy_path)
+        return res
+
+    def _drain_test(self):
+        """Pick the finished run up on the UI thread and show it."""
+        if self._test is None:
+            self.testing.stop()
+            return
+        fut, feed, tf = self._test
+        if not fut.done():
+            self._update_status()
+            return
+        self._test = None
+        self.testing.stop()
+        try:
+            res = fut.result()
+        except bt.StrategyError as exc:
+            QtWidgets.QMessageBox.warning(self, "Tester", str(exc))
+            self._update_status()
+            return
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Tester",
+                                          f"the run failed: {type(exc).__name__}: {exc}")
+            self._update_status()
+            return
+        # Mark the trades on every chart of that market whose timeframe matches,
+        # so they arrive with the bars as the replay plays, at any speed.
+        for w in self.windows:
+            if w.feed is feed:
+                if abs(TIMEFRAMES[w.tf.currentIndex()][1] - tf) > 1e-9 and feed.kind == "tick":
+                    w.tf.setCurrentText(fmt_tf(tf))
+                w.set_trades(res)
+        report = TesterReport(self, res, res.strategy)
+        report.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        report.show()
+        self._update_status()
+
     @property
     def on_wall(self):
         return self.stack.currentWidget() is self.wall_host
@@ -1802,6 +2211,11 @@ class MainWindow(QtWidgets.QMainWindow):
             label.setText(text)
 
     def _update_status(self):
+        if self._test is not None:
+            done, total = self._test_at
+            where = f"  {done:,} of {total:,} bars" if total else ""
+            self._say(self.sim, f"TESTING   running the strategy{where}")
+            return
         if self._futures:
             n = len(self.wmodel.feeds)
             self._say(self.sim, f"LOADING   {n} of {n + len(self._futures)} markets ready")

@@ -72,6 +72,7 @@ tick.
 | Ctrl+O | add data files; already-open files are not loaded twice |
 | Ctrl+Shift+O | open a saved workspace |
 | Ctrl+S | save the current workspace |
+| Ctrl+T | Tester: run a strategy file on one market |
 | Space | play / pause |
 | S | one frame |
 | R | rewind every market |
@@ -101,6 +102,139 @@ timeframe, view, Follow state and indicators. **Open Workspace**
 It is plain JSON, so it is readable and editable, and it stores paths rather
 than data. A file that has moved since is reported by name and the rest of the
 workspace still opens.
+
+## Tester
+
+**Tester...** (`Ctrl+T`) runs a strategy of your own over one market and tells
+you what it did. It asks for two things: a strategy file, and the rules to
+trade it under. The rules are optional -- there are defaults for all of them --
+and you can type them into the box instead of keeping a file.
+
+### The strategy file
+
+Ordinary Python with one function in it. `strategies/sma_cross.py` is a working
+example to copy.
+
+```python
+def signal(bars, pos):
+    close = bars["close"]
+    if close.size < 50:
+        return None                  # not enough history yet
+    return 1 if close[-20:].mean() > close[-50:].mean() else -1
+```
+
+`bars` is a dict of numpy arrays -- `ts`, `open`, `high`, `low`, `close`,
+`vol` -- ending at the bar that has just closed. **There is nothing after it**,
+so you cannot trade on a price you would not have known. `pos` is where you
+already are: `1` long, `-1` short, `0` flat.
+
+Return the position you *want*: `1`, `-1`, `0`, or `None` to change nothing.
+Market Replay works out the orders. **A signal on a bar is filled at the next
+bar's open**, never at the close you just saw.
+
+The file is imported and run with the program's own privileges, exactly as in
+every other backtester. Only open a strategy you wrote or trust.
+
+### The rules
+
+One `key = value` a line. `#` starts a comment, `:` works as well as `=`, and
+spaces and underscores in a key are the same thing. A line that is not a rule
+is reported rather than ignored, so a typo in a stop loss cannot pass quietly.
+
+| rule | default | meaning |
+|---|---|---|
+| `capital` | 100000 | starting equity |
+| `size` | 100% | per trade: a percent of equity, or a fixed quantity if you drop the `%` |
+| `stop loss` | 0 | percent from entry; 0 is none |
+| `take profit` | 0 | percent from entry; 0 is none |
+| `max drawdown` | 0 | percent; trading stops for good when hit; 0 is none |
+| `commission` | 0 | percent of the traded value, each side |
+| `slippage` | 0 | percent of the price, each side, always against you |
+| `long only` | no | `yes` refuses short signals |
+| `max trades` | 0 | stop after this many; 0 is no limit |
+
+`strategies/rules.txt` is a filled-in example.
+
+### How a trade is filled
+
+- A signal on bar *i* is filled at bar *i+1*'s **open**.
+- Slippage always goes against you: a buy pays more, a sell receives less.
+- Commission comes off both sides.
+- A stop or target is checked against each bar's high and low and fills **at
+  its own price**, not at the close.
+- If one bar holds both the stop and the target, the **stop** is taken. The bar
+  does not say which came first, and the other way flatters the result.
+- An open position at the end of the data is closed at the last bar's close.
+- A **percent** size scales with the account, so it can only ever approach
+  zero: measured, 1,000 falls to 10.05 and keeps trading. Use `max drawdown` to
+  stop a run that is merely bleeding. A **fixed** size does not shrink, so a
+  losing run takes the equity through zero -- the run stops at the bar that did
+  it and says so.
+
+### What you get back
+
+The report names every number and shows the equity curve:
+
+| | |
+|---|---|
+| Trades | how many, won and lost |
+| Win rate | wins as a percent of closed trades |
+| Expected value | `win% x average win - loss% x average loss`, per trade |
+| Average win / loss | the two halves of that figure |
+| Net profit | currency and percent |
+| Fees paid | commission, totalled |
+| Sharpe ratio | on the equity curve's own returns, annualised from the bar spacing. **No risk-free rate** |
+| Winning trade period | the UTC hour in which the most winning trades *closed*, and its share |
+| Losing trade period | the same for losing trades |
+| Max drawdown | the deepest fall from a peak, percent and currency |
+| Drawdown duration | the longest wait from a peak back to it, and whether it ever got back |
+| Winning streak | the longest run of consecutive wins |
+| Losing streak | the longest run of consecutive losses |
+
+**Save trade log...** and **Save equity curve...** each open a normal save
+dialog, so the files go in the folder you pick. Both are CSV with UTC times:
+the log has a row a trade (side, both times, both prices, quantity, P&L, fee,
+bars held, why it closed, equity after), the curve a row a bar.
+
+### Without the window
+
+The runner has no Qt in it, so a strategy can be checked from a terminal:
+
+```
+python tester.py strategies/sma_cross.py sample_data/NIFTY_1min.parquet 300 --rules strategies/rules.txt
+```
+
+The two paths are the strategy and the data, the number is the bar size in
+seconds, and `--rules` is optional.
+
+### Watching it on the chart
+
+The trades are marked on the market's chart: a clay triangle up for a long
+entry, down for a short, a green dot for a winning exit and a terracotta dot
+for a losing one. They are drawn **only as far as the replay has reached**, so
+pressing Play at any speed shows them arrive with the bars they happened on.
+
+Changing the chart's timeframe drops the marks, because the bars they were
+found on no longer exist. Run it again on the new timeframe.
+
+### Speed
+
+The run is one pass in time order, on a worker thread, so a long one does not
+freeze the window and the status bar counts the bars. Measured on a 500,000-bar
+random walk:
+
+| | bars a second | per bar |
+|---|---|---|
+| the harness alone | 1,401,000 | 0.71 us |
+| with the SMA cross above | 252,000 | 3.96 us |
+
+So the cost is your own strategy, not the loop around it: two `mean()` calls
+are 3.2 of those 4.0 microseconds. A 90,000-bar file is under half a second; a
+10-year minute chart is about 15 seconds.
+
+The marks cost +0.02 ms a frame at 100x, and only show up at 1 day/s
+(+1.73 ms), where the window moves 1,440 bars a frame and the chart alone
+already costs 7.6 ms.
 
 ## Indicators
 
@@ -413,6 +547,9 @@ repaints/s on the integrated chip either way.
 | `icon.py` | draws `marketreplay.ico` at every size Windows asks for |
 | env | `MARKET_REPLAY_FPS` (144), `MARKET_REPLAY_WATCH_HZ` (5), `MARKET_REPLAY_CACHE` |
 | `indicators.py` | the indicator maths, pandas rolling/ewm over bar arrays |
+| `tester.py` | the strategy runner, the rules, the metrics. No Qt, so it runs headless |
+| `test_tester.py` | tester self-check: `python test_tester.py` |
+| `strategies/` | a worked example strategy and rules file to copy |
 | `test_indicators.py` | checks each one against its definition |
 | `install.ps1` | Desktop + Start Menu shortcuts for a source copy |
 | `MarketReplay.spec` | PyInstaller build: one folder, no Python needed |

@@ -376,4 +376,112 @@ QtWidgets.QMessageBox.warning = staticmethod(lambda *a, **k: None)
 w.open_workspace(missing)
 print(f"  workspace: {want_charts} charts restored with timeframe, indicators and follow")
 
+# -- the tester ---------------------------------------------------------------
+# The dialog is modal, so the run is driven the way open_tester drives it:
+# submit to the pool, then let the timer slot pick it up.
+import tester as bt
+
+tw = next(m for m in w.windows if m.feed.kind == "tick")
+tw.view.setCurrentText("Candles")
+tw.tf.setCurrentText("1m")
+tw.follow.setChecked(True)
+qa.processEvents()
+
+dlg = A.TesterDialog(w, w.wmodel.feeds, lambda f: 60)
+assert dlg.market.count() == len(w.wmodel.feeds)
+dlg.strategy.setText(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "strategies", "sma_cross.py"))
+dlg.rules.setPlainText("capital = 100000\nsize = 20%")
+_, rules_text, feed, tf = dlg.picked()
+assert tf == 60.0, tf
+# a bar file cannot be rebucketed, so its timeframe box must be locked
+for i, f in enumerate(w.wmodel.feeds):
+    dlg.market.setCurrentIndex(i)
+    assert dlg.tf.isEnabled() == (f.kind == "tick"), f.name
+dlg.deleteLater()
+
+strategy = bt.load_strategy(dlg.strategy.text())
+rules, unknown = bt.parse_rules(rules_text)
+assert not unknown
+if w._pool is None:
+    from concurrent.futures import ThreadPoolExecutor
+    w._pool = ThreadPoolExecutor(max_workers=2)
+w._test = (w._pool.submit(w._run_test, tw.feed, 60.0, strategy, rules, "sma_cross.py"),
+           tw.feed, 60.0)
+reports = []
+A.TesterReport.show = lambda self: reports.append(self)
+for _ in range(2000):
+    w._drain_test(); qa.processEvents()
+    if w._test is None:
+        break
+assert w._test is None, "the run never finished"
+assert len(reports) == 1, reports
+rep = reports[0]
+res = rep.res
+assert res.trades, "the sample strategy found no trades on the sample data"
+assert res.equity.size == res.bars and np.isfinite(res.equity).all()
+assert tw.trades is res.trades and tw.trade_tf == 60.0
+
+# the marks are only the trades the replay has reached, inside the drawn window
+def marks():
+    n = 0
+    for it in tw._marks.values():
+        xs = it.getData()[0]
+        n += 0 if xs is None else len(xs)
+    return n
+
+w.restart(); tw._dirty = True; tw.refresh(force=True); qa.processEvents()
+assert marks() == 0, "marks showed before the replay reached them"
+w.playing = True
+nbars = res.bars
+while tw.feed.bar_count < nbars and not tw.feed.eof:
+    w.clock.step(budget=20000)
+tw._dirty = True; tw.refresh(force=True); qa.processEvents()
+shown = marks()
+assert shown, "no marks once the whole file had played"
+lo, hi = tw._window(tw.feed.bar_count, tw.chart.view_bars)
+inside = sum(1 for t in res.trades if lo <= t["entry_i"] < hi) + \
+         sum(1 for t in res.trades if lo <= t["exit_i"] < hi)
+assert shown == inside, (shown, inside)
+assert shown <= 2 * len(res.trades)
+
+# a timeframe change makes the marks stale, so they must go
+tw.tf.setCurrentText("5m"); qa.processEvents()
+assert marks() == 0, "stale marks survived a timeframe change"
+tw.tf.setCurrentText("1m"); qa.processEvents()
+tw._dirty = True; tw.refresh(force=True); qa.processEvents()
+assert marks() == inside, "marks did not come back on the matching timeframe"
+print(f"  tester: {len(res.trades)} trades, {shown} marks in the drawn window, "
+      f"stale marks dropped on a timeframe change")
+
+# the report's two downloads must write the user's file where they chose
+import tempfile as _tf
+out = _tf.mkdtemp()
+asked = []
+def fake_save(parent, caption, path, filt):
+    asked.append(caption)
+    return os.path.join(out, os.path.basename(path)), filt
+QtWidgets.QFileDialog.getSaveFileName = staticmethod(fake_save)
+rep.save_trades(); rep.save_equity()
+files = sorted(os.listdir(out))
+assert len(files) == 2, files
+log = open(os.path.join(out, [f for f in files if "trades" in f][0])).read()
+curve = open(os.path.join(out, [f for f in files if "equity" in f][0])).read()
+assert len(log.strip().splitlines()) == len(res.trades) + 1
+assert len(curve.strip().splitlines()) == res.ts.size + 1
+assert log.startswith("no,side,entry_time,exit_time") and curve.startswith("time,equity")
+assert len(asked) == 2 and all("Save" in c for c in asked)
+print(f"  tester: saved {files[0]} and {files[1]} where the dialog was pointed")
+
+# a strategy file that cannot work must be refused before anything runs
+bad = os.path.join(out, "nosignal.py")
+open(bad, "w").write("x = 1\n")
+try:
+    bt.load_strategy(bad)
+except bt.StrategyError as exc:
+    assert "no signal" in str(exc)
+else:
+    raise AssertionError("a file with no signal() was accepted")
+print("  tester: a file with no signal() is refused with an explanation")
+
 print(chr(10) + "all checks passed")
