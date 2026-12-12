@@ -184,3 +184,31 @@ jobs:
             (Get-ChildItem installer_out | ForEach-Object { $_.FullName }) `
             --repo '${{ github.repository }}' --clobber
           Write-Host 'attached to ${{ steps.ver.outputs.tag }}'
+
+      # The release body kept going up with its markdown stripped, because it
+      # was pasted by hand: three releases in a row lost every #, ** and `,
+      # and the tables arrived as tab-separated runs, because the notes were
+      # copied from a rendered view rather than from the raw file.  Keep them
+      # in the repo and let the build set them, so nobody copies anything.
+      # Add release_notes/<version>.md with a release; with no such file the
+      # body is left exactly as it is.  A published release clones the tag,
+      # not the default branch, so the notes file has to be in the commit the
+      # tag points at -- put it in the same pull request as the version bump.
+      - name: Set the release notes
+        if: steps.ver.outputs.tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = "release_notes\${{ steps.ver.outputs.version }}.md"
+          if (-not (Test-Path $notes)) {
+            Write-Host "no $notes, leaving the release body as it is"
+            exit 0
+          }
+          gh release edit '${{ steps.ver.outputs.tag }}' --notes-file $notes `
+            --repo '${{ github.repository }}'
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "could not set the release body from $notes"
+            exit 1
+          }
+          Write-Host "release body set from $notes"
