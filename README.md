@@ -132,6 +132,25 @@ Return the position you *want*: `1`, `-1`, `0`, or `None` to change nothing.
 Market Replay works out the orders. **A signal on a bar is filled at the next
 bar's open**, never at the close you just saw.
 
+To set the size as well, return `(side, size)`, where `size` multiplies the
+`size` rule: `(1, 2)` is "long, at twice the usual". The multiplier is read when
+a position is opened and ignored while one is held, so asking for a bigger size
+every bar does not churn in and out to get it.
+
+A strategy that only makes sense at one size can carry its own rules:
+
+```python
+RULES = """
+capital = 10000000
+size    = 1 lot
+lot size = 100000
+"""
+```
+
+The tester fills the rules box from that string while the box is untouched, so
+the size and the capital cannot be left at the defaults by forgetting to type
+them. Anything you type in the box wins.
+
 The file is imported and run with the program's own privileges, exactly as in
 every other backtester. Only open a strategy you wrote or trust.
 
@@ -150,18 +169,50 @@ is reported rather than ignored, so a typo in a stop loss cannot pass quietly.
 | `max drawdown` | 0 | percent; trading stops for good when hit; 0 is none |
 | `commission` | 0 | percent of the traded value, each side |
 | `slippage` | 0 | percent of the price, each side, always against you |
+| `spread` | 0 | price units, or a percent with a `%`. Half on each fill, against you. **A file with bid and ask charges its own instead** |
+| `lot size` | 0 | units in one lot, so `size = 1 lot` works; 0 is none |
+| `max exposure` | 0 | percent of equity one position may be worth. It shrinks the size to fit rather than skipping the trade; 0 is no cap |
+| `pnl currency` | quote | `base` divides the profit by the exit price, for a pair that does not pay in the account's currency |
 | `long only` | no | `yes` refuses short signals |
+| `exit at close` | no | `yes` closes every position at the close of its own bar |
+| `no trade` | -- | hours no fill may happen in, e.g. `00:00-05:00 Asia/Kolkata`. Checked at the **fill**, not the signal |
+| `max gap` | 0 | bars; a wider hole in the data cancels the order and closes the position before it; 0 is none |
 | `max trades` | 0 | stop after this many; 0 is no limit |
+| `report timezone` | UTC | zone for the report's hours and the saved CSV. What is stored stays UTC |
 
 `strategies/rules.txt` is a filled-in example.
+
+### Costs
+
+A backtest that charges nothing is the easiest way to believe in an edge that
+is not there, so the report prints what it charged on the **Costs charged**
+line -- and prints `NONE -- every fill was at the mid` when that is the truth.
+
+A tick file with `bid` and `ask` is cached as the **mid** of the two, because
+that is the right mark for a chart. It is the wrong price to trade at: a buyer
+pays the ask and a seller gets the bid, so a run off mid bars is half a spread
+better than reality going in and half again coming out. The tester reads the
+real spread at each bar's opening tick and charges it. One pip on a
+100,000-unit position is about ten of the quote currency a round turn, so on a
+few thousand trades the cost is easily larger than the result being reported.
+
+A bar file has no quotes to read, so say what the spread was with the `spread`
+rule. A rule you typed always wins over the file's own.
 
 ### How a trade is filled
 
 - A signal on bar *i* is filled at bar *i+1*'s **open**.
 - Slippage always goes against you: a buy pays more, a sell receives less.
 - Commission comes off both sides.
+- Half the spread comes off each fill, against you.
 - A stop or target is checked against each bar's high and low and fills **at
   its own price**, not at the close.
+- Unless the bar **opened past the level**. A gap is where you really get out:
+  a stop becomes a market order at the open, and a target is a limit, so it
+  fills at its price or at the better open, never worse. Weekend gaps in a
+  currency pair gaps over every weekend, and a news gap can be many times the
+  stop's distance, so a stop that always filled at its own price was inventing
+  money.
 - If one bar holds both the stop and the target, the **stop** is taken. The bar
   does not say which came first, and the other way flatters the result.
 - An open position at the end of the data is closed at the last bar's close.
@@ -184,7 +235,8 @@ The report names every number and shows the equity curve:
 | Net profit | currency and percent |
 | Fees paid | commission, totalled |
 | Sharpe ratio | on the equity curve's own returns, annualised from the bar spacing. **No risk-free rate** |
-| Winning trade period | the UTC hour in which the most winning trades *closed*, and its share |
+| Costs charged | the spread, commission and slippage actually applied, or `NONE` |
+| Winning trade period | the hour in which the most winning trades *closed*, and its share. `report timezone` picks the clock |
 | Losing trade period | the same for losing trades |
 | Max drawdown | the deepest fall from a peak, percent and currency |
 | Drawdown duration | the longest wait from a peak back to it, and whether it ever got back |
@@ -192,7 +244,9 @@ The report names every number and shows the equity curve:
 | Losing streak | the longest run of consecutive losses |
 
 **Save trade log...** and **Save equity curve...** each open a normal save
-dialog, so the files go in the folder you pick. Both are CSV with UTC times:
+dialog, so the files go in the folder you pick. Both are CSV, in UTC unless
+`report timezone` says otherwise -- and then the header names the zone, because
+a column of local times with nothing saying which local is a trap:
 the log has a row a trade (side, both times, both prices, quantity, P&L, fee,
 bars held, why it closed, equity after), the curve a row a bar.
 

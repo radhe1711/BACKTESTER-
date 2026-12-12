@@ -16,7 +16,19 @@ the orders, and fills them at the next bar's open.
 
 Position size, stops, fees and the drawdown limit are not your job -- they go
 in the rules box next to the file picker, so you can change them without
-touching this file.
+touching this file.  A strategy that only makes sense at one size can say so in
+a RULES string, as below: the tester fills the box from it, so the size and the
+capital cannot be left at the defaults by forgetting to type them.
+"""
+
+# The tester uses these when the rules box has not been touched.  Anything
+# typed in the box wins, so this is a default and not a lock.
+RULES = """
+capital      = 100000
+size         = 10%
+stop loss    = 1%
+take profit  = 2%
+max exposure = 100%
 """
 FAST, SLOW = 20, 50
 

@@ -33,8 +33,24 @@ RULES = (
     ("max drawdown", 0.0, "Percent. Trading stops for good when breached. 0 is none."),
     ("commission", 0.0, "Percent of the traded value, each side."),
     ("slippage", 0.0, "Percent of the price, each side, always against you."),
+    # Text, not a number, like `size`: parse_rules turns a float rule into a
+    # float and drops the % doing it, and a spread needs to know whether it was
+    # given in price units or as a percent of the price.
+    ("spread", "0", "Price units, or a percent of the price. Half on each fill, "
+                    "against you. A file with bid and ask uses its own instead."),
+    ("lot size", 0.0, "Units in one lot, so `size` can be given in lots. 0 is none."),
+    ("max exposure", 0.0, "Percent of equity a position may be worth. It shrinks "
+                          "the size to fit. 0 is no cap."),
+    ("pnl currency", "quote", "quote: profit in the price's own currency. "
+                              "base: divided by the exit price, for USDJPY and such."),
     ("long only", False, "Refuse short signals."),
+    ("exit at close", False, "Close every position at the close of its own bar."),
+    ("no trade", "", "Refuse a fill in these hours, e.g. 00:00-05:00 Asia/Kolkata."),
+    ("max gap", 0.0, "Bars. A wider hole in the data cancels the order and closes "
+                     "the position before it. 0 is none."),
     ("max trades", 0.0, "Stop after this many trades. 0 is no limit."),
+    ("report timezone", "UTC", "Zone for the times in the report and the saved CSV. "
+                               "What is stored stays UTC."),
 )
 DEFAULTS = {k: v for k, v, _ in RULES}
 
@@ -68,12 +84,20 @@ def load_strategy(path):
             "A strategy file needs one:\n\n"
             "    def signal(bars, pos):\n"
             "        return 1 if bars['close'][-1] > bars['close'][-20:].mean() else 0")
+    # A strategy that knows the rules it needs can carry them in a RULES string,
+    # and the dialog fills the box from it.  An attribute on the function, so
+    # that nothing has to import the file twice to read it.
+    fn.rules_text = str(getattr(mod, "RULES", "") or "")
     return fn
 
 
 def _pct(text, key):
     """A rule value as a plain number.  A trailing % is dropped, not scaled."""
-    s = str(text).strip().rstrip("%").replace(",", "").replace("_", "")
+    s = str(text).strip().replace(",", "").replace("_", "")
+    for suffix in ("%", "lots", "lot"):
+        if s.lower().endswith(suffix):
+            s = s[: -len(suffix)].strip()
+            break
     try:
         return float(s)
     except ValueError:
@@ -87,6 +111,64 @@ def _flag(text, key):
     if s in ("no", "false", "off", "0", "n", ""):
         return False
     raise StrategyError(f"rule '{key}': {text!r} is not yes or no")
+
+
+def _zone(name, key):
+    """A time zone by name, checked now rather than at the first bar.
+
+    Through pandas, which is already a dependency and carries its own zone
+    table: `zoneinfo` has none on Windows without the `tzdata` package.
+    """
+    name = str(name).strip() or "UTC"
+    if name.upper() == "UTC":
+        return "UTC"
+    import pandas as pd
+    try:
+        pd.Timestamp(0, unit="s", tz=name)
+    except Exception:
+        raise StrategyError(
+            f"rule '{key}': {name!r} is not a time zone. "
+            "Try UTC, Asia/Kolkata, Europe/Athens or America/New_York.") from None
+    return name
+
+
+def _window(text, key):
+    """(from, to, zone) out of "00:00-05:00 Asia/Kolkata".  Seconds past midnight.
+
+    `from` may be after `to`: 22:00-02:00 is the four hours around midnight.
+    """
+    s = str(text).strip()
+    if not s:
+        return None
+    span, _, zone = s.partition(" ")
+    zone = _zone(zone, key)
+    if "-" not in span:
+        raise StrategyError(f"rule '{key}': {text!r} must be HH:MM-HH:MM, "
+                            "and may end with a time zone")
+    out = []
+    for half in span.split("-", 1):
+        bits = half.strip().split(":")
+        try:
+            h, mi = int(bits[0]), int(bits[1]) if len(bits) > 1 else 0
+        except (ValueError, IndexError):
+            raise StrategyError(f"rule '{key}': {half!r} is not a time of day") from None
+        if not (0 <= h <= 24 and 0 <= mi < 60):
+            raise StrategyError(f"rule '{key}': {half!r} is not a time of day")
+        out.append(h * 3600 + mi * 60)
+    if out[0] == out[1]:
+        raise StrategyError(f"rule '{key}': {text!r} is an empty window")
+    return out[0], out[1], zone
+
+
+def _local_seconds(ts, zone):
+    """Seconds past local midnight for every timestamp, in one pass."""
+    whole = np.asarray(ts, dtype="int64")
+    if zone == "UTC":
+        return whole % 86400
+    import pandas as pd
+    idx = pd.DatetimeIndex(pd.to_datetime(whole, unit="s", utc=True)).tz_convert(zone)
+    return (np.asarray(idx.hour) * 3600 + np.asarray(idx.minute) * 60
+            + np.asarray(idx.second)).astype("int64")
 
 
 def parse_rules(text):
@@ -126,11 +208,18 @@ def parse_rules(text):
         raise StrategyError("rule 'capital': must be above zero")
     if _pct(out["size"], "size") <= 0:
         raise StrategyError("rule 'size': must be above zero")
-    for key in ("stop loss", "take profit", "commission", "slippage", "max trades"):
-        if out[key] < 0:
+    for key in ("stop loss", "take profit", "commission", "slippage", "max trades",
+                "spread", "lot size", "max exposure", "max gap"):
+        if _pct(out[key], key) < 0:
             raise StrategyError(f"rule '{key}': must not be negative")
     if not 0 <= out["max drawdown"] <= 100:
         raise StrategyError("rule 'max drawdown': must be a percent between 0 and 100")
+    if str(out["pnl currency"]).strip().lower() not in ("quote", "base"):
+        raise StrategyError("rule 'pnl currency': must be 'quote' or 'base'")
+    # Checked here, not at the first bar: a typo in a zone name must stop the
+    # run before it has printed half a report.
+    _window(out["no trade"], "no trade")
+    _zone(out["report timezone"], "report timezone")
     return out, unknown
 
 
@@ -146,6 +235,8 @@ class Result:
         self.bars = 0
         self.seconds = 0.0        # how long the run took
         self.tf = 0.0             # the timeframe it ran on, for the chart markers
+        self.spread = 0.0         # mean spread charged, 0 when none was
+        self.spread_from = ""     # "the file's quotes" or "the spread rule"
         self.market = ""
         self.strategy = ""
 
@@ -163,7 +254,11 @@ def run(bars, signal, rules, progress=None):
     `signal(bars, pos)` is handed the bars up to and including the one that has
     just closed -- numpy views, so the call costs nothing to make -- and the
     position it is in: -1 short, 0 flat, 1 long.  It returns the position it
-    wants (1, -1 or 0), or None to leave things alone.
+    wants (1, -1 or 0), or None to leave things alone.  It may return
+    `(side, size)` instead, where size multiplies the `size` rule: `(1, 2)` is
+    "long, at twice the usual".  The multiplier is read when a position is
+    opened and ignored while one is held, so a strategy that keeps asking for a
+    bigger size does not churn in and out to get it.
 
     shortcut: one market, one timeframe, one position at a time, and the loop
     is Python at about 300,000 bars a second.  A 1 TB tick file is minutes of
@@ -172,6 +267,10 @@ def run(bars, signal, rules, progress=None):
     """
     import time
     t0 = time.perf_counter()
+    # Any rule the caller left out is its default.  parse_rules always hands
+    # over the full set, but run() is also called with a dict built by hand,
+    # and a missing key should be the default and not a KeyError halfway in.
+    rules = {**DEFAULTS, **rules}
     res = Result(rules)
     cols = {k: np.asarray(bars[k], dtype="float64") for k in BAR_KEYS}
     ts, op, hi, lo, cl, vl = (cols["ts"], cols["open"], cols["high"],
@@ -186,10 +285,56 @@ def run(bars, signal, rules, progress=None):
 
     size, pct_size = str(rules["size"]).strip(), str(rules["size"]).strip().endswith("%")
     size = _pct(size, "size")
+    lot = _pct(rules["lot size"], "lot size") or 1.0
+    cap = _pct(rules["max exposure"], "max exposure")
     sl, tp = rules["stop loss"] / 100.0, rules["take profit"] / 100.0
     comm, slip = rules["commission"] / 100.0, rules["slippage"] / 100.0
     max_dd, long_only = rules["max drawdown"], rules["long only"]
     max_trades = int(rules["max trades"])
+    at_close = bool(rules["exit at close"])
+    base_ccy = str(rules["pnl currency"]).strip().lower() == "base"
+    gap_bars = _pct(rules["max gap"], "max gap")
+    # The median spacing, so "two bars" means two bars whatever the timeframe
+    # is.  A weekend is not a hole: every Monday would be one.  shortcut: the
+    # median, not the calendar, so a market that trades 6 hours a day has a
+    # nightly hole of three bars at 1h -- set max gap above it, or leave it off.
+    step = float(np.median(np.diff(ts))) if n > 2 else 0.0
+
+    # Half the spread on each fill, always against you.  A file that carries
+    # bid and ask knows its own spread bar by bar, and that is the honest
+    # number: the mid is a price nobody ever traded at.  One pip on a
+    # 100,000-unit position is about ten of the quote currency a round turn, so
+    # a few thousand trades is tens of thousands -- more than most runs report
+    # as their whole result, which is how a backtest that charges nothing comes
+    # to show an edge that is not there.  The rule is for bar files, which have
+    # no quotes to read, and it wins when it is set, because a typed number is
+    # a deliberate answer and the data's own is only a default.
+    spread_txt = str(rules["spread"]).strip()
+    spread = _pct(spread_txt, "spread")
+    quoted = bars.get("spread")
+    halfv = None
+    if spread:
+        halfv = (op * (spread / 200.0) if spread_txt.endswith("%")
+                 else np.full(n, spread / 2.0))
+    elif quoted is not None:
+        halfv = np.asarray(quoted, dtype="float64") / 2.0
+        halfv = np.where(np.isfinite(halfv) & (halfv > 0.0), halfv, 0.0)
+        if not halfv.any():
+            halfv = None                   # all zero: skip the work per fill
+    if halfv is not None:
+        res.spread = float(np.mean(halfv) * 2.0)
+        res.spread_from = "the spread rule" if spread else "the file's quotes"
+
+    # Hours no fill may happen in, checked at the fill and not at the signal:
+    # a strategy that decides at 23:00 is filled at 00:00, and it is the fill
+    # that the broker and the liquidity care about.
+    win = _window(rules["no trade"], "no trade")
+    blocked = None
+    if win:
+        shut_from, shut_to, zone = win
+        secs = _local_seconds(ts, zone)
+        blocked = ((secs >= shut_from) & (secs < shut_to) if shut_from < shut_to
+                   else (secs >= shut_from) | (secs < shut_to))
 
     realized = float(rules["capital"])
     peak = realized
@@ -200,33 +345,51 @@ def run(bars, signal, rules, progress=None):
     halted = ""
     trades = res.trades
 
-    def fill(px, side):
-        """What you actually get, with the slippage always against you."""
-        return px * (1.0 + slip) if side > 0 else px * (1.0 - slip)
+    if halfv is None:
+        def fill(px, side, i):
+            """What you actually get, with the slippage always against you."""
+            return px * (1.0 + slip) if side > 0 else px * (1.0 - slip)
+    else:
+        def fill(px, side, i):
+            """The spread's far side, then the slippage, both against you."""
+            px += side * halfv[i]
+            return px * (1.0 + slip) if side > 0 else px * (1.0 - slip)
 
     def close_at(px, i, why):
         nonlocal realized, pos, qty
-        px = fill(px, -pos)
+        px = fill(px, -pos, i)
         fee = qty * (entry + px) * comm
-        pnl = pos * qty * (px - entry) - fee
+        # Profit in the price's own currency first: for USDJPY that is yen, and
+        # the account is in dollars, so dividing by the exit rate is what turns
+        # 1,000 JPY into 6.60 USD.  The percent stays a percent either way.
+        gross = pos * qty * (px - entry) - fee
+        pnl = gross / px if base_ccy and px else gross
         realized += pnl
         trades.append({
             "side": "long" if pos > 0 else "short",
             "entry_ts": entry_ts, "exit_ts": float(ts[i]),
             "entry": entry, "exit": px, "qty": qty,
             "pnl": pnl, "fee": fee,
-            "pnl_pct": 100.0 * pos * (px - entry) / entry if entry else 0.0,
+            # The return on what the position was worth, fee included.  It used
+            # to be the bare price move, so a run with any commission printed a
+            # percent that did not match the money in the next column.
+            "pnl_pct": 100.0 * gross / (qty * entry) if qty and entry else 0.0,
             "bars": i - entry_i, "reason": why, "equity": realized,
             "entry_i": entry_i, "exit_i": i,
         })
         pos = qty = 0.0
 
-    def open_at(px, i, side):
+    def open_at(px, i, side, mult=1.0):
         nonlocal pos, qty, entry, entry_ts, entry_i, stop, target
-        px = fill(px, side)
+        px = fill(px, side, i)
         if px <= 0:
             return
-        want = (realized * size / 100.0 / px) if pct_size else size
+        want = (realized * size / 100.0 / px) if pct_size else size * lot
+        want *= mult
+        if cap:
+            # Shrink to the cap rather than skip the trade: a size that is too
+            # big is a sizing mistake, not a reason to miss the signal.
+            want = min(want, realized * cap / 100.0 / px)
         if want <= 0 or not np.isfinite(want):
             return
         pos, qty, entry, entry_ts, entry_i = float(side), want, px, float(ts[i]), i
@@ -235,22 +398,63 @@ def run(bars, signal, rules, progress=None):
 
     for i in range(1, n):
         px_open = op[i]
+        # 0. a hole in the data.  Nobody could trade through a closed market or
+        #    a missing week, so the order is cancelled and an open position
+        #    leaves at the last price before the hole rather than being carried
+        #    across it.  A long file quietly holds a few trades over a public
+        #    holiday or a week the export missed, which no account does.
+        if gap_bars and step > 0 and ts[i] - ts[i - 1] > gap_bars * step:
+            pending = None
+            if pos:
+                close_at(cl[i - 1], i - 1, "gap")
+                res.equity[i - 1] = realized
+        # The count is of closed trades, so blocking the next open is what
+        # makes the rule exact: it used to close the position *after* the limit
+        # was reached, and `max trades = 10` returned eleven.  The count has to
+        # be read at the moment of opening, not once at the top of the bar: a
+        # strategy that reverses closes trade N and opens N+1 in the same bar,
+        # and a flag taken before the close still said there was room.
+        if max_trades and len(trades) >= max_trades and not pos:
+            halted = f"stopped at bar {i:,}: the max trades rule of {max_trades:,} was reached"
+            res.equity[i:] = realized
+            break
         # 1. yesterday's decision, at today's open
-        if pending is not None and pending != pos:
+        if pending is not None and pending[0] != pos:
             if pos:
                 close_at(px_open, i, "signal")
-            if pending and not halted:
-                open_at(px_open, i, pending)
+            if (pending[0] and (not max_trades or len(trades) < max_trades)
+                    and (blocked is None or not blocked[i])):
+                open_at(px_open, i, pending[0], pending[1])
             pending = None
         # 2. the bar plays out.  Both levels hit in one bar: assume the stop
         #    went first -- the bar does not say, and the other way flatters.
         if pos:
+            # A position carried in from an earlier bar can find the open
+            # already past its level.  A gap is where you get out: the stop
+            # becomes a market order at the open, and the target is a limit, so
+            # it fills at its price or at the better open, never worse.
+            gapped = entry_i < i
             if stop and (lo[i] <= stop if pos > 0 else hi[i] >= stop):
-                close_at(stop, i, "stop")
+                px = stop
+                if gapped:
+                    px = min(stop, px_open) if pos > 0 else max(stop, px_open)
+                close_at(px, i, "stop")
             elif target and (hi[i] >= target if pos > 0 else lo[i] <= target):
-                close_at(target, i, "target")
-        # 3. mark the book
-        eq = realized + (pos * qty * (fill(cl[i], -pos) - entry) if pos else 0.0)
+                px = target
+                if gapped:
+                    px = max(target, px_open) if pos > 0 else min(target, px_open)
+                close_at(px, i, "target")
+        if pos and at_close:
+            close_at(cl[i], i, "close")
+        # 3. mark the book at what closing now would fetch: the far side of the
+        #    spread, which the quotes give, but not the slippage or the
+        #    commission, which are guesses about an order nobody has sent.
+        if pos:
+            mark = cl[i] - pos * (halfv[i] if halfv is not None else 0.0)
+            gross = pos * qty * (mark - entry)
+            eq = realized + (gross / mark if base_ccy and mark else gross)
+        else:
+            eq = realized
         res.equity[i] = eq
         peak = max(peak, eq)
         # Broke is broke.  A fixed size does not shrink with the account, so a
@@ -271,12 +475,6 @@ def run(bars, signal, rules, progress=None):
             halted = f"stopped at bar {i:,}: the max drawdown rule of {max_dd:g}% was hit"
             res.equity[i:] = realized
             break
-        if max_trades and len(trades) >= max_trades:
-            if pos:
-                close_at(cl[i], i, "max trades")
-            halted = f"stopped at bar {i:,}: the max trades rule of {max_trades:,} was reached"
-            res.equity[i:] = realized
-            break
         # 4. ask the strategy, with no sight of anything past this bar
         try:
             j = i + 1
@@ -293,15 +491,33 @@ def run(bars, signal, rules, progress=None):
             res.equity[i:] = eq
             break
         if want is not None:
-            want = int(want)
+            mult = 1.0
+            if isinstance(want, (tuple, list)):
+                if len(want) != 2:
+                    halted = (f"the strategy returned {len(want)} values at bar {i:,}; "
+                              "a pair is (side, size)")
+                    res.equity[i:] = eq
+                    break
+                want, mult = want[0], want[1]
+            try:
+                want, mult = int(want), float(mult)
+            except (TypeError, ValueError):
+                halted = (f"the strategy returned {want!r} at bar {i:,}; "
+                          "it must be 1, -1, 0, None or (side, size)")
+                res.equity[i:] = eq
+                break
             if want not in (-1, 0, 1):
                 halted = f"the strategy returned {want} at bar {i:,}; it must be 1, -1, 0 or None"
+                res.equity[i:] = eq
+                break
+            if not (mult > 0) or not np.isfinite(mult):
+                halted = f"the strategy asked for a size of {mult!r} at bar {i:,}; it must be above zero"
                 res.equity[i:] = eq
                 break
             if want < 0 and long_only:
                 want = 0
             if want != pos:
-                pending = want
+                pending = (want, mult)
         if progress is not None and i % PROGRESS_EVERY == 0:
             # A progress call that answers False stops the run.  Without it,
             # closing the window waits for the loop: the pool's threads are not
@@ -322,11 +538,15 @@ def run(bars, signal, rules, progress=None):
     return res
 
 
-def _hour_mode(stamps):
-    """The UTC hour of day that holds the most of these, and its share."""
+def _hour_mode(stamps, zone="UTC"):
+    """The hour of day that holds the most of these, and its share.
+
+    In `zone`, because "most losses at 19:00 UTC" is 00:30 in Kolkata and
+    nobody reads their own trading day in UTC.
+    """
     if not len(stamps):
         return None, 0.0
-    h = (np.asarray(stamps, dtype="int64") // 3600) % 24
+    h = _local_seconds(stamps, zone) // 3600
     counts = np.bincount(h, minlength=24)
     best = int(counts.argmax())
     return best, 100.0 * counts[best] / len(stamps)
@@ -394,8 +614,22 @@ def metrics(res):
     # -5, 0, -5 reported 2 losses and a losing streak of 3.
     exits = np.array([x["exit_ts"] for x in t]) if t else np.empty(0)
     won, lost = pnl > 0, pnl < 0
-    m["win_hour"], m["win_hour_share"] = _hour_mode(exits[won])
-    m["loss_hour"], m["loss_hour_share"] = _hour_mode(exits[lost])
+    zone = _zone(res.rules.get("report timezone", "UTC"), "report timezone")
+    m["zone"] = zone
+    # What a round turn cost, spelled out.  A backtest that charges nothing is
+    # the easiest way to believe in an edge that is not there, so the report
+    # says so in the same breath as the profit instead of leaving it to be
+    # worked out from the rules.
+    bits = []
+    if res.spread:
+        bits.append(f"spread {res.spread:.6g} from {res.spread_from}")
+    for key, unit in (("commission", "% a side"), ("slippage", "% a side")):
+        v = _pct(res.rules.get(key, 0.0), key)
+        if v:
+            bits.append(f"{key} {v:g}{unit}")
+    m["costs"] = ", ".join(bits) or "NONE -- every fill was at the mid"
+    m["win_hour"], m["win_hour_share"] = _hour_mode(exits[won], zone)
+    m["loss_hour"], m["loss_hour_share"] = _hour_mode(exits[lost], zone)
 
     # Drawdown: deepest fall from a peak, and the longest wait to get back.
     m["max_dd_pct"] = m["max_dd_abs"] = 0.0
@@ -434,10 +668,10 @@ def fmt_span(sec):
     return f"{mi}m" if mi else f"{int(sec)}s"
 
 
-def _hour(h, share, what):
+def _hour(h, share, what, zone="UTC"):
     if h is None:
         return f"no {what} trades"
-    return f"{h:02d}:00-{h:02d}:59 UTC  ({share:.0f}% of them)"
+    return f"{h:02d}:00-{h:02d}:59 {zone}  ({share:.0f}% of them)"
 
 
 def report_rows(m):
@@ -453,10 +687,13 @@ def report_rows(m):
         ("Average loss", f"{m['avg_loss']:,.2f}"),
         ("Net profit", f"{m['net_pnl']:,.2f}   ({m['return_pct']:+.2f}%)"),
         ("Fees paid", f"{m['fees']:,.2f}"),
+        ("Costs charged", m.get("costs", "")),
         ("Final equity", f"{m['final_equity']:,.2f}"),
         ("Sharpe ratio", "--" if not np.isfinite(m["sharpe"]) else f"{m['sharpe']:.2f}  annualised"),
-        ("Winning trade period", _hour(m["win_hour"], m["win_hour_share"], "winning")),
-        ("Losing trade period", _hour(m["loss_hour"], m["loss_hour_share"], "losing")),
+        ("Winning trade period", _hour(m["win_hour"], m["win_hour_share"], "winning",
+                                       m.get("zone", "UTC"))),
+        ("Losing trade period", _hour(m["loss_hour"], m["loss_hour_share"], "losing",
+                                      m.get("zone", "UTC"))),
         ("Max drawdown", f"{m['max_dd_pct']:.2f}%   ({m['max_dd_abs']:,.2f})"),
         ("Drawdown duration", dd),
         ("Winning streak", f"{m['win_streak']:,} trades"),
@@ -467,8 +704,8 @@ def report_rows(m):
 BLOCK = 1 << 16          # rows whose stamps are formatted in one go
 
 
-def _stamps(ts):
-    """UTC stamps for a block of epoch seconds, formatted all at once.
+def _stamps(ts, zone="UTC"):
+    """Stamps for a block of epoch seconds, formatted all at once.
 
     datetime.fromtimestamp().strftime() costs about 2 us a row, which was most
     of what saving a long curve cost.  Measured on a 3,700,000-bar equity
@@ -484,19 +721,33 @@ def _stamps(ts):
     # fractional second a second late (-0.5 read as 1970-01-01 00:00:00 where
     # strftime says 1969-12-31 23:59:59).  One pass a block, and the stamps
     # then match the old per-row formula on every input.
-    return [s.replace("T", " ") for s in
-            np.floor(np.asarray(ts, dtype="float64")).astype("datetime64[s]").astype(str)]
+    whole = np.floor(np.asarray(ts, dtype="float64")).astype("datetime64[s]")
+    if zone != "UTC":
+        # Through pandas, then straight back to naive datetime64 so that numpy
+        # does the formatting: DatetimeIndex.strftime is a Python loop and cost
+        # 2 us a row, which is what the blocks above exist to avoid.
+        import pandas as pd
+        whole = (pd.DatetimeIndex(whole).tz_localize("UTC").tz_convert(zone)
+                 .tz_localize(None).values.astype("datetime64[s]"))
+    return [s.replace("T", " ") for s in whole.astype(str)]
 
 
 def trade_rows(res):
-    """The trade log, oldest first, times in UTC, a row at a time."""
-    yield ("no,side,entry_time,exit_time,entry,exit,quantity,pnl,pnl_pct,"
+    """The trade log, oldest first, a row at a time.
+
+    Times in the `report timezone` rule's zone, UTC by default.  The header
+    names it when it is not UTC: a column of local times with nothing saying
+    which local is a trap for whoever reads the file next.
+    """
+    zone = _zone(res.rules.get("report timezone", "UTC"), "report timezone")
+    mark = "" if zone == "UTC" else f" ({zone})"
+    yield (f"no,side,entry_time{mark},exit_time{mark},entry,exit,quantity,pnl,pnl_pct,"
            "fee,bars_held,exit_reason,equity_after\n")
     trades = res.trades
     for a in range(0, len(trades), BLOCK):
         block = trades[a:a + BLOCK]
-        ins = _stamps([x["entry_ts"] for x in block])
-        outs = _stamps([x["exit_ts"] for x in block])
+        ins = _stamps([x["entry_ts"] for x in block], zone)
+        outs = _stamps([x["exit_ts"] for x in block], zone)
         for k, (t, into, outof) in enumerate(zip(block, ins, outs), a + 1):
             yield (f"{k},{t['side']},{into},{outof},"
                    f"{t['entry']:.10g},{t['exit']:.10g},{t['qty']:.10g},{t['pnl']:.10g},"
@@ -506,12 +757,13 @@ def trade_rows(res):
 
 def equity_rows(res, every=1):
     """The equity curve, one row a bar.  `every` thins it for a huge run."""
-    yield "time,equity\n"
+    zone = _zone(res.rules.get("report timezone", "UTC"), "report timezone")
+    yield f"time{'' if zone == 'UTC' else ' (' + zone + ')'},equity\n"
     every = max(1, int(every))
     ts, eq = res.ts[::every], res.equity[::every]
     for a in range(0, ts.size, BLOCK):
         b = min(a + BLOCK, ts.size)
-        for stamp, v in zip(_stamps(ts[a:b]), eq[a:b]):
+        for stamp, v in zip(_stamps(ts[a:b], zone), eq[a:b]):
             yield f"{stamp},{v:.10g}\n"
 
 

@@ -440,4 +440,219 @@ for name, tf in (("EURUSD_ticks.csv", 60.0), ("RELIANCE_daily.csv", 86400.0),
           f"win {m['win_rate']:4.1f}%  dd {m['max_dd_pct']:5.2f}%  "
           f"{rate:>9,.0f} bars/s")
 
+# ---------------------------------------------------------------- real costs
+print("test_a_fill_costs_what_the_quotes_say")
+
+
+def _bars(px, step=3600.0, spread=None):
+    """A bar series out of a price list.  Flat bars, so only the fills matter."""
+    px = np.asarray(px, dtype="float64")
+    out = {"ts": 1_700_000_000.0 + step * np.arange(px.size), "open": px, "high": px,
+           "low": px, "close": px, "vol": np.zeros(px.size)}
+    if spread is not None:
+        out["spread"] = np.full(px.size, float(spread))
+    return out
+
+
+def _in_out(n=6):
+    """Long on the first bar, flat on the third: one trade, filled at opens."""
+    return lambda d, pos: 1 if len(d["ts"]) < 3 else 0
+
+
+# The cached price column is the mid of bid and ask, so a run off these bars
+# used to fill at a price nobody ever traded at -- half a spread better than
+# the truth going in, and again coming out.  One pip on a 100,000-unit position
+# is about ten of the quote currency a round turn, so on a few thousand trades
+# the cost the engine was not charging outweighs the result it was reporting.
+flat = [1.1] * 6
+free = T.run(_bars(flat), _in_out(), T.parse_rules("size = 100%")[0])
+paid = T.run(_bars(flat, spread=0.0002), _in_out(), T.parse_rules("size = 100%")[0])
+assert abs(free.trades[0]["pnl"]) < 1e-9, "a flat market with no cost must cost nothing"
+assert paid.trades[0]["entry"] == 1.1001, paid.trades[0]["entry"]   # bought the ask
+assert paid.trades[0]["exit"] == 1.0999, paid.trades[0]["exit"]     # sold the bid
+assert paid.trades[0]["pnl"] < 0, "a round turn in a flat market loses the spread"
+assert paid.spread_from == "the file's quotes"
+# A bar file has no quotes, so the rule says what the spread was.  It wins when
+# it is set: a typed number is a deliberate answer, the file's is a default.
+ruled = T.run(_bars(flat), _in_out(), T.parse_rules("size = 100%\nspread = 0.0002")[0])
+assert ruled.trades[0]["entry"] == paid.trades[0]["entry"], ruled.trades[0]
+assert ruled.spread_from == "the spread rule"
+pct = T.run(_bars(flat), _in_out(), T.parse_rules("size = 100%\nspread = 0.01%")[0])
+assert abs(pct.trades[0]["entry"] - 1.1 * 1.00005) < 1e-12, pct.trades[0]["entry"]
+over = T.run(_bars(flat, spread=0.0002), _in_out(),
+             T.parse_rules("size = 100%\nspread = 0.0004")[0])
+assert over.trades[0]["entry"] == 1.1002, over.trades[0]["entry"]
+# and the report says what it charged, so that a free run cannot pass for a real one
+assert T.metrics(free)["costs"] == "NONE -- every fill was at the mid"
+assert "spread 0.0002 from the file's quotes" in T.metrics(paid)["costs"]
+print("  the spread is paid on both sides, from the quotes or from the rule,")
+print(f"  and the report says: {T.metrics(paid)['costs']!r} / {T.metrics(free)['costs']!r}")
+
+# A gap straight through the stop used to fill AT the stop, which invents the
+# difference.  A currency pair gaps over every weekend and a news gap can be
+# many times the stop's distance, so with any stop set the engine was paying out
+# money no broker would.
+g = _bars([100.0] * 10)
+for k in ("open", "high", "low", "close"):
+    g[k] = g[k].copy()
+    g[k][5] = 90.0                       # the market reopens 10% down
+res = T.run(g, lambda d, pos: 1, T.parse_rules("size = 100%\nstop loss = 2%")[0])
+t = res.trades[0]
+assert t["reason"] == "stop" and t["exit"] == 90.0, t
+assert abs(t["pnl_pct"] + 10.0) < 1e-9, t["pnl_pct"]
+# a target is a limit, so a gap past it fills at the better price, never worse
+for k in ("open", "high", "low", "close"):
+    g[k][5] = 110.0
+res = T.run(g, lambda d, pos: 1, T.parse_rules("size = 100%\ntake profit = 2%")[0])
+assert res.trades[0]["reason"] == "target" and res.trades[0]["exit"] == 110.0, res.trades[0]
+# and a level reached inside the bar it was opened in still fills at the level
+same = _bars([100.0] * 6)
+same["low"] = same["low"].copy(); same["low"][2:] = 97.0
+res = T.run(same, lambda d, pos: 1, T.parse_rules("size = 100%\nstop loss = 2%")[0])
+assert res.trades[0]["exit"] == 98.0, res.trades[0]
+print("  a gap through a stop fills at the open, a gap past a target at the better price")
+
+# max trades counted closed trades and then closed the open one on top, so the
+# rule returned one more trade than it was given.  It takes a strategy that
+# reverses to show it: that closes trade N and opens N+1 in the same bar, and a
+# limit read once at the top of the bar still saw room.
+flip_flat = lambda d, pos: 1 if (len(d["ts"]) // 5) % 2 == 0 else 0
+reverses = lambda d, pos: 1 if (len(d["ts"]) // 5) % 2 == 0 else -1
+for limit in (1, 2, 3, 10):
+    for sig, what in ((flip_flat, "long then flat"), (reverses, "long then short")):
+        r = T.run(_bars([100.0] * 400), sig,
+                  T.parse_rules(f"size = 100%\nmax trades = {limit}")[0])
+        assert len(r.trades) == limit, (what, limit, len(r.trades))
+        assert f"max trades rule of {limit:,}" in r.note, r.note
+print("  max trades = N returns exactly N, reversing or not")
+
+# pnl_pct was the bare price move, so a run with any commission printed a
+# percent that did not match the money in the next column.
+r = T.run(_bars([100.0, 100.0, 100.0, 110.0, 110.0]), _in_out(),
+          T.parse_rules("size = 100%\ncommission = 1%")[0])
+t = r.trades[0]
+assert abs(t["pnl_pct"] - 7.9) < 1e-9, t["pnl_pct"]      # 10% move less 2.1% of fees
+assert abs(t["pnl_pct"] - 100.0 * t["pnl"] / (t["qty"] * t["entry"])) < 1e-9, t
+print(f"  pnl_pct {t['pnl_pct']:.2f}% matches pnl {t['pnl']:,.2f}, fee included")
+
+
+# -------------------------------------------------------------- sizing rules
+print("test_the_size_rules_do_what_they_say")
+
+TEN_M = "capital = 10000000\n"
+sizes = {}
+for key, rule in (("1 lot", "size = 1 lot\nlot size = 100000"),
+                  ("2 lots", "size = 2 lots\nlot size = 100000"),
+                  ("capped", "size = 2 lots\nlot size = 100000\nmax exposure = 10%"),
+                  ("percent", "size = 100%")):
+    sizes[key] = T.run(_bars([100.0] * 6), _in_out(), T.parse_rules(TEN_M + rule)[0]
+                       ).trades[0]["qty"]
+assert sizes["1 lot"] == 100_000.0 and sizes["2 lots"] == 200_000.0, sizes
+# the cap shrinks the size to fit instead of skipping the signal
+assert sizes["capped"] == 10_000_000.0 * 0.10 / 100.0, sizes
+assert sizes["percent"] == 100_000.0, sizes
+print("  lots, and a 10% exposure cap: "
+      + ", ".join(f"{k} {v:,.0f}" for k, v in sizes.items()))
+
+# USDJPY pays in yen on a dollar account, so the profit has to be divided by
+# the exit rate.  1.5 yen on 100,000 units is 150,000 JPY, not 150,000 USD.
+jpy = _bars([150.0, 150.0, 150.0, 151.5, 151.5])
+q = T.run(jpy, _in_out(), T.parse_rules("size = 1 lot\nlot size = 100000")[0]).trades[0]
+b = T.run(jpy, _in_out(), T.parse_rules(
+    "size = 1 lot\nlot size = 100000\npnl currency = base")[0]).trades[0]
+assert q["pnl"] == 150_000.0 and abs(b["pnl"] - 150_000.0 / 151.5) < 1e-9, (q["pnl"], b["pnl"])
+assert abs(q["pnl_pct"] - b["pnl_pct"]) < 1e-9, "a percent is a percent either way"
+print(f"  pnl currency = base turns {q['pnl']:,.0f} JPY into {b['pnl']:,.2f} USD")
+
+# A strategy may ask for its own size, so that one signal can be twice another.
+doubled = T.run(_bars([100.0] * 8), lambda d, pos: (1, 2.0) if len(d["ts"]) < 3 else (0, 1.0),
+                T.parse_rules(TEN_M + "size = 1 lot\nlot size = 100000")[0])
+assert doubled.trades[0]["qty"] == 200_000.0, doubled.trades[0]["qty"]
+for bad, says in (((1, 0), "above zero"), ((1, -2), "above zero"),
+                  ((1, 2, 3), "a pair is"), (("up", 1), "must be 1, -1, 0")):
+    r = T.run(_bars([100.0] * 8), lambda d, pos, v=bad: v, T.parse_rules("size = 100%")[0])
+    assert says in r.note, (bad, r.note)
+print("  (side, size) doubles the base size, and a bad pair is refused with a reason")
+
+
+# --------------------------------------------------- when a fill may happen
+print("test_fills_respect_the_clock_and_the_holes")
+
+# Checked at the fill, not at the signal: a strategy that decides at 23:00 is
+# filled at 00:00, and it is the fill the broker sees.
+day = _bars([100.0] * 48)
+day["ts"] = 1_700_006_400.0 - (1_700_006_400.0 % 86400) + 3600.0 * np.arange(48)
+flip = lambda d, pos: 1 if pos == 0 else 0
+hours = lambda r: sorted({int(x["entry_ts"] % 86400) // 3600 for x in r.trades})
+plain = hours(T.run(day, flip, T.parse_rules("size = 100%")[0]))
+shut = hours(T.run(day, flip, T.parse_rules("size = 100%\nno trade = 00:00-05:00")[0]))
+assert not ({0, 1, 2, 3, 4} & set(shut)), shut
+# Not a subset of the unblocked hours: this strategy flips every bar, so losing
+# the first five hours moves the whole alternation on to the odd ones.  Fewer
+# fills in the day is the claim, not the same fills minus some.
+assert 0 < len(shut) < len(plain), (plain, shut)
+# the same window in another zone blocks other UTC hours, and wraps midnight
+kol = hours(T.run(day, flip, T.parse_rules(
+    "size = 100%\nno trade = 00:00-05:00 Asia/Kolkata")[0]))
+assert not ({19, 20, 21, 22, 23} & set(kol)), kol     # midnight in Kolkata is 18:30 UTC
+wrap = hours(T.run(day, flip, T.parse_rules("size = 100%\nno trade = 22:00-02:00")[0]))
+assert not ({22, 23, 0, 1} & set(wrap)), wrap
+print(f"  00:00-05:00 UTC leaves {shut[:4]}..., the same hours in Kolkata leave {kol[:4]}...")
+
+# A hole in the data is not a market.  A long file quietly holds a few trades
+# over a public holiday or a week the export missed, which no account does.
+holed = _bars([100.0] * 12)
+holed["ts"] = np.concatenate([np.arange(6), np.arange(6) + 100]) * 3600.0 + 1_700_000_000.0
+for k in ("open", "high", "low", "close"):
+    holed[k] = holed[k].copy(); holed[k][6:] = 90.0      # it reopens 10% lower
+held = T.run(holed, lambda d, pos: 1, T.parse_rules("size = 100%")[0])
+cut = T.run(holed, lambda d, pos: 1, T.parse_rules("size = 100%\nmax gap = 2")[0])
+assert [x["reason"] for x in held.trades] == ["end"], held.trades
+assert cut.trades[0]["reason"] == "gap" and cut.trades[0]["exit"] == 100.0, cut.trades[0]
+assert held.equity[-1] < cut.equity[-1], (held.equity[-1], cut.equity[-1])
+print(f"  max gap closed out at 100.00 before the hole instead of riding it to "
+      f"{held.equity[-1]:,.0f}")
+
+# One trade a bar, for a strategy that is not meant to hold anything overnight.
+rising = _bars([100.0, 101.0, 102.0, 103.0, 104.0, 105.0])
+one_bar = T.run(rising, lambda d, pos: 1, T.parse_rules("size = 100%\nexit at close = yes")[0])
+whole = T.run(rising, lambda d, pos: 1, T.parse_rules("size = 100%")[0])
+assert len(one_bar.trades) == 4 and {x["bars"] for x in one_bar.trades} == {0}, one_bar.trades
+assert {x["reason"] for x in one_bar.trades} == {"close"}, one_bar.trades
+assert len(whole.trades) == 1 and whole.trades[0]["bars"] == 3, whole.trades
+print("  exit at close turns one 4-bar hold into four one-bar trades")
+
+
+# ------------------------------------------------------- the report's clock
+print("test_the_report_can_be_read_in_a_local_clock")
+
+res = T.run(_bars([100.0, 100.0, 100.0, 110.0, 110.0]), _in_out(),
+            T.parse_rules("size = 100%")[0])
+utc = T.trade_csv(res).splitlines()
+res.rules["report timezone"] = "Asia/Kolkata"
+kolkata = T.trade_csv(res).splitlines()
+assert "entry_time (Asia/Kolkata)" in kolkata[0], kolkata[0]
+assert "entry_time," in utc[0] and "(" not in utc[0], utc[0]
+a = dt.datetime.strptime(utc[1].split(",")[2], "%Y-%m-%d %H:%M:%S")
+b = dt.datetime.strptime(kolkata[1].split(",")[2], "%Y-%m-%d %H:%M:%S")
+assert (b - a) == dt.timedelta(hours=5, minutes=30), (a, b)
+assert T.metrics(res)["zone"] == "Asia/Kolkata"
+assert "Asia/Kolkata" in dict(T.report_rows(T.metrics(res)))["Winning trade period"]
+# the stored timestamps never move; only what is printed does
+assert res.trades[0]["entry_ts"] == T.run(
+    _bars([100.0, 100.0, 100.0, 110.0, 110.0]), _in_out(),
+    T.parse_rules("size = 100%")[0]).trades[0]["entry_ts"]
+# and a zone that does not exist is refused before the run, not during it
+for bad in ("report timezone = Mars/Olympus", "no trade = 9am-5pm",
+            "pnl currency = usd", "spread = -1", "no trade = 03:00-03:00"):
+    try:
+        T.parse_rules(bad)
+    except T.StrategyError:
+        pass
+    else:
+        raise AssertionError(f"{bad!r} was accepted")
+print(f"  {utc[1].split(',')[2]} UTC reads as {kolkata[1].split(',')[2]} in Kolkata, "
+      "and the header says which")
+
+
 print("\nall checks passed")

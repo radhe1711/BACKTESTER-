@@ -525,10 +525,32 @@ class TesterDialog(QtWidgets.QDialog):
             # used to import it a second time, so anything the strategy does at
             # module level -- a print, a log, loading a model -- happened twice.
             self.fn = bt.load_strategy(self.strategy.text().strip())
-            _, unknown = bt.parse_rules(self.rules.toPlainText())
+            text = self.rules.toPlainText()
+            # A strategy that carries a RULES string gets it used, so that the
+            # size and the capital cannot be left at the defaults by forgetting
+            # to type them: a 10 M account traded at "100% of 100,000" is a
+            # whole backtest thrown away, and nothing on screen said so.  Only
+            # while the box is untouched -- a rule the user typed is the answer.
+            own = getattr(self.fn, "rules_text", "")
+            if own.strip() and text.strip() == self.template().strip():
+                self.rules.setPlainText(own)
+                text = own
+            rules, unknown = bt.parse_rules(text)
         except bt.StrategyError as exc:
             QtWidgets.QMessageBox.warning(self, "Cannot run this", str(exc))
             return
+        if not text.strip() or text.strip() == self.template().strip():
+            if QtWidgets.QMessageBox.question(
+                    self, "No rule was changed",
+                    "This run uses the defaults:\n\n"
+                    f"    size      {rules['size']}\n"
+                    f"    capital   {rules['capital']:,.2f}\n"
+                    f"    spread    {rules['spread']}   "
+                    "(a file with bid and ask uses its own)\n\n"
+                    "A real account's size and capital belong here, or in a\n"
+                    "RULES = \"\"\"...\"\"\" block in the strategy file.\n\n"
+                    "Run on the defaults?") != QtWidgets.QMessageBox.Yes:
+                return
         if unknown:
             keys = "\n".join(f"  {k}" for k in unknown[:8])
             if QtWidgets.QMessageBox.question(

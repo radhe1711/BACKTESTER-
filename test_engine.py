@@ -498,6 +498,65 @@ def test_a_rebuilt_cache_replaces_the_old_one():
     print("  three exports of one file leave one cache, and another file's is untouched")
 
 
+def test_the_bars_carry_the_spread_the_quotes_had():
+    """A run off mid bars pays no spread, which is money it never had.
+
+    The cache stores the mid of bid and ask as one price column, so a bar built
+    from it opens at a price that was never quoted: half a spread better than
+    the ask a buyer pays, and half better than the bid a seller gets.  On a
+    currency pair that is one pip wide, that gap is about ten of the quote
+    currency a round turn on a 100,000-unit position, which on a few thousand
+    trades outweighs what such a run reports as its result -- so the bars have
+    to be able to say what the spread was at each fill.
+    """
+    import tempfile
+    tmp = tempfile.mkdtemp()
+    was, loader.CACHE_DIR = loader.CACHE_DIR, os.path.join(tmp, "cache")
+    try:
+        n = 40_000
+        rng = np.random.default_rng(11)
+        px = 100 + np.cumsum(rng.standard_normal(n) * 0.01)
+        # A spread that moves, so a wrong index cannot pass by luck.  Rounded
+        # to what the file will hold, so the comparison below is exact rather
+        # than within whatever the CSV kept.
+        half = 0.005 + 0.004 * np.sin(np.arange(n) / 97.0)
+        bid, ask = np.round(px - half, 6), np.round(px + half, 6)
+        path = os.path.join(tmp, "quotes.csv")
+        with open(path, "w") as fh:
+            fh.write("time,bid,ask\n")
+            fh.writelines(f"{1_700_000_000 + i},{b:.6f},{a:.6f}\n"
+                          for i, (b, a) in enumerate(zip(bid, ask)))
+        seen = set()
+        for tf in (0.5, 1.0, 60.0, 3600.0):
+            feed = Feed(path, tf=tf)
+            assert feed.has_quotes, "bid and ask were in the file"
+            bars = feed.all_bars()
+            assert "spread" in bars, tf
+            starts = np.asarray(feed._starts, dtype="int64")
+            want = (ask - bid)[starts]
+            assert np.allclose(bars["spread"], want, atol=1e-12), (
+                tf, bars["spread"][:3], want[:3])
+            assert bars["spread"].size == bars["open"].size == starts.size, tf
+            # the mid is halfway between the quotes, which is why it costs
+            assert np.allclose(bars["open"], ((ask + bid) / 2.0)[starts], atol=1e-12), tf
+            seen.add(feed._base is not None and tf >= feed._base_tf)
+        assert seen == {True, False}, (
+            "both the tick path and the base-bar path must be exercised", seen)
+        # A file with no quotes carries none, and a run on it is not charged.
+        plain = os.path.join(tmp, "bars.csv")
+        with open(plain, "w") as fh:
+            fh.write("time,open,high,low,close\n")
+            fh.writelines(f"{1_700_000_000 + i * 60},{p:.5f},{p:.5f},{p:.5f},{p:.5f}\n"
+                          for i, p in enumerate(px[:500]))
+        quiet = Feed(plain, tf=60.0)
+        assert not quiet.has_quotes and quiet.bar_spread() is None
+        assert "spread" not in quiet.all_bars()
+        print("  the spread at each bar's opening tick, on both bar-building paths")
+    finally:
+        loader.CACHE_DIR = was
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     for fn in list(globals()):
         if fn.startswith("test_"):
