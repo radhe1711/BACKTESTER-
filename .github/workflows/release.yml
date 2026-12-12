@@ -99,7 +99,12 @@ jobs:
               gh release list --repo '${{ github.repository }}' --limit 20
               exit 1
             }
-            $v = $tag -replace '^v', ''
+            # Strip a leading v, and the dot after it that keeps getting typed:
+            # v.0.1.0 for v0.1.0 twice, then v.0.5.0.  Each one cost a build and
+            # a re-tag.  The version is still checked below, so a genuinely odd
+            # tag is still refused -- this only forgives the one typo everyone
+            # makes.
+            $v = $tag -replace '^[vV]\.?', ''
           } else {
             $v = (Select-String -Path app.py -Pattern '^__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           }
