@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import threading
 
 import numpy as np
 import pyarrow as pa
@@ -372,6 +373,11 @@ def file_format(path):
         return "feather"
     if e in (".json", ".jsonl", ".ndjson"):
         return "json"
+    # .xlsx and .xlsm are what openpyxl reads, so those work out of the box.
+    # .xls needs xlrd and .ods needs odfpy, which requirements.txt does not
+    # install -- but they stay on this path, because pandas then says exactly
+    # which package to install.  Sending them to the CSV reader instead only
+    # turned that into a parse error about a binary file.
     if e in (".xlsx", ".xls", ".xlsm", ".ods"):
         return "excel"
     return "csv"
@@ -502,6 +508,27 @@ class Source:
         return out
 
 
+def aggregate(starts, ts, o, h, l, c, vol, tf, end=None):
+    """OHLCV bars for the runs [starts[j], starts[j+1]) of a sorted series.
+
+    `starts` indexes the first row of each bar, `end` is one past the last row
+    to use (the whole series when None).  A tick series passes its price as all
+    four of o/h/l/c; aggregating coarser bars out of finer ones passes the four
+    columns it has.
+
+    This was written out three times -- engine's tick path, engine's base-bar
+    path and the cache writer -- and held in step by a test that checked two of
+    them against each other.  One copy now, same test.
+    """
+    n = ts.size if end is None else int(end)
+    e = np.empty(starts.size, dtype="int64")
+    e[:-1], e[-1] = starts[1:] - 1, n - 1
+    return {"ts": np.floor(ts[starts] / tf) * tf, "open": o[starts],
+            "high": np.fmax.reduceat(h[:n], starts),
+            "low": np.fmin.reduceat(l[:n], starts),
+            "close": c[e], "vol": np.add.reduceat(vol[:n], starts)}
+
+
 # ---------------------------------------------------------------------- cache
 # Every format above is read once into plain float64 columns on disk, then
 # memory-mapped.  Replay becomes array slicing: no per-market prefetch buffer,
@@ -589,15 +616,10 @@ class _BaseBars:
             self._emit(i0, ts, p, v, s[:-1], cut)
 
     def _emit(self, i0, ts, p, v, s, end):
-        e = np.empty(s.size, dtype="int64")
-        e[:-1], e[-1] = s[1:] - 1, end - 1
-        out = {"ts": np.floor(ts[s] / self.tf) * self.tf, "open": p[s],
-               "high": np.fmax.reduceat(p[:end], s),
-               "low": np.fmin.reduceat(p[:end], s),
-               "close": p[e], "vol": np.add.reduceat(v[:end], s),
-               # float64 like every other cache column, so mapped() needs no
-               # second dtype; exact to 2**53, far past any row count.
-               "i": (i0 + s).astype("float64")}
+        out = aggregate(s, ts, p, p, p, p, v, self.tf, end)
+        # float64 like every other cache column, so mapped() needs no second
+        # dtype; exact to 2**53, far past any row count.
+        out["i"] = (i0 + s).astype("float64")
         for k in self.KEYS:
             self.f[k].write(np.ascontiguousarray(out[k], dtype="float64").tobytes())
         self.rows += int(s.size)
@@ -625,7 +647,14 @@ def build_cache(path, out, progress=None):
     once at the end.  It must not raise and must not block.
     """
     src = Source(path)
-    tmp = out + ".part"
+    # A temp directory of this builder's own.  It used to be out + ".part" for
+    # everybody, and the first line of the build deletes it -- so a second app
+    # window opening the same new file deleted the first one's half-written
+    # columns underneath it.  Raced four times, both sides failed three of
+    # them, with "index 1199999 is out of bounds for axis 0 with size 932760"
+    # and a missing meta.json.  os.replace below is already atomic, so the
+    # loser of a race simply writes the same answer twice.
+    tmp = f"{out}.part.{os.getpid()}.{threading.get_ident()}"
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp, exist_ok=True)
     keys = ["ts"] + sorted(src.cols) + ([] if src.kind != "tick" else list(DERIVED))
@@ -677,17 +706,61 @@ def build_cache(path, out, progress=None):
             f.close()
         if base is not None:
             base.close()
-    if not rows:
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise ValueError(f"{os.path.basename(path)}: no rows")
-    with open(os.path.join(tmp, "meta.json"), "w") as f:
-        json.dump({"name": src.name, "kind": src.kind, "rows": rows, "keys": keys,
-                   "cols": sorted(src.cols),
-                   "base_tf": BASE_TF if base is not None else 0.0,
-                   "base_rows": base.rows if base is not None else 0,
-                   "base_keys": list(_BaseBars.KEYS) if base is not None else []}, f)
-    shutil.rmtree(out, ignore_errors=True)
-    os.replace(tmp, out)
+    try:
+        if not rows:
+            raise ValueError(f"{os.path.basename(path)}: no rows")
+        with open(os.path.join(tmp, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"name": src.name, "kind": src.kind, "rows": rows, "keys": keys,
+                       # which file this is a cache of, so _drop_stale can tell
+                       "path": os.path.abspath(path),
+                       "cols": sorted(src.cols),
+                       "base_tf": BASE_TF if base is not None else 0.0,
+                       "base_rows": base.rows if base is not None else 0,
+                       "base_keys": list(_BaseBars.KEYS) if base is not None else []}, f)
+        # First one to finish wins, and nothing deletes a cache that is already
+        # in place: mapped() only gets here when there was no meta.json, so a
+        # directory holding one is a finished cache somebody else just built,
+        # and it says the same thing ours does.  Deleting it to make room for
+        # an identical copy only opened a window for a reader to find nothing.
+        if os.path.exists(os.path.join(out, "meta.json")):
+            return
+        os.replace(tmp, out)            # atomic, and tmp is gone afterwards
+        tmp = None
+    finally:
+        # A unique tmp per builder is what stops two of them wiping each other,
+        # but it also means nothing else will ever clear ours: tidy up after a
+        # failed or beaten build rather than leaving half a cache on the disk.
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _drop_stale(out, path):
+    """Delete earlier caches of the same file.
+
+    A cache folder is named after a hash of the path, size and mtime, so a
+    re-exported file is a new folder and the old one used to stay for ever:
+    one 38.7 MB file exported three times left three full copies, 330 MB, and
+    nothing on disk said which belonged to what.  meta.json now names its
+    source, so the siblings can go.  A cache written before that has no
+    "path" and is left alone rather than guessed at.
+    """
+    want = os.path.abspath(path)
+    keep = os.path.basename(out)
+    try:
+        names = os.listdir(CACHE_DIR)
+    except OSError:
+        return
+    for name in names:
+        if name == keep:
+            continue
+        old = os.path.join(CACHE_DIR, name)
+        try:
+            with open(os.path.join(old, "meta.json"), encoding="utf-8") as f:
+                if json.load(f).get("path") != want:
+                    continue
+        except (OSError, ValueError):
+            continue          # not a finished cache, or not this file's
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def mapped(path, progress=None):
@@ -700,9 +773,10 @@ def mapped(path, progress=None):
     if not os.path.exists(os.path.join(out, "meta.json")):
         os.makedirs(CACHE_DIR, exist_ok=True)
         build_cache(path, out, progress)
+        _drop_stale(out, path)
         if progress is not None:
             progress(None)              # None means finished
-    with open(os.path.join(out, "meta.json")) as f:
+    with open(os.path.join(out, "meta.json"), encoding="utf-8") as f:
         meta = json.load(f)
     # np.asarray strips the memmap subclass without copying: np.memmap defines
     # __getitem__ in Python, which costs ~14 us a call -- more than everything

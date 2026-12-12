@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from loader import mapped
+from loader import aggregate, mapped
 
 # A gap longer than this many times a feed's own average spacing is treated as
 # the market being shut, and is jumped rather than waited out.  Sitting through
@@ -134,17 +134,12 @@ class Feed:
             self._starts = np.zeros(0, dtype="int64")
             self._bars = {k: np.empty(0) for k in BAR_KEYS}
             return
-        e = np.empty(s.size, dtype="int64")
-        e[:-1], e[-1] = s[1:] - 1, bts.size - 1
+        b = self._base
         # Tick indices, because the cursor and the live partial bar are counted
         # in ticks; only the aggregation moved off them.
-        self._starts = self._base["i"][s].astype("int64")
-        self._bars = {"ts": np.floor(bts[s] / self.tf) * self.tf,
-                      "open": self._base["open"][s],
-                      "high": np.fmax.reduceat(self._base["high"], s),
-                      "low": np.fmin.reduceat(self._base["low"], s),
-                      "close": self._base["close"][e],
-                      "vol": np.add.reduceat(self._base["vol"], s)}
+        self._starts = b["i"][s].astype("int64")
+        self._bars = aggregate(s, bts, b["open"], b["high"], b["low"],
+                               b["close"], b["vol"], self.tf)
 
     def _build_bars(self):
         """Bucket the whole tick file into bars once; replay then just slices."""
@@ -161,20 +156,16 @@ class Feed:
         if not s.size:
             self._bars = {k: np.empty(0) for k in BAR_KEYS}
             return
-        e = np.empty(s.size, dtype="int64")
-        e[:-1], e[-1] = s[1:] - 1, ts.size - 1
         v = self.c.get("vol")
         if v is None:
-            vol = np.zeros(s.size)
+            vol = np.zeros(ts.size)
         else:
             v = np.asarray(v)
             # nan_to_num copies the whole column, eight bytes a tick.  Most
             # files have no gap in volume, so test first and copy only if one
             # is there: one pass and one byte a tick in the usual case.
-            vol = np.add.reduceat(v if not np.isnan(v).any() else np.nan_to_num(v), s)
-        self._bars = {"ts": np.floor(ts[s] / self.tf) * self.tf, "open": p[s],
-                      "high": np.fmax.reduceat(p, s), "low": np.fmin.reduceat(p, s),
-                      "close": p[e], "vol": vol}
+            vol = v if not np.isnan(v).any() else np.nan_to_num(v)
+        self._bars = aggregate(s, ts, p, p, p, p, vol, self.tf)
 
     def _bar_count(self):
         if self.kind != "tick":

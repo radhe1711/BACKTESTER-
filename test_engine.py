@@ -1,5 +1,7 @@
 """Self-check: python test_engine.py   (needs sample_data/, run make_samples.py first)"""
 import os
+import shutil
+
 import numpy as np
 import pandas as pd
 
@@ -405,6 +407,95 @@ def test_step_still_advances_one_row():
     assert f.t >= t_after_step, (t_after_step, f.t)
     assert f.t - t_after_step < 1.0, "playing after Step jumped the clock"
     print("  Step advances one row and leaves the clock where it put it")
+
+
+def _walk_csv(tmp, n=200_000):
+    """A synthetic tick CSV big enough that two builds of it really overlap."""
+    path = os.path.join(tmp, "walk.csv")
+    px = 100 + np.cumsum(np.random.default_rng(5).standard_normal(n) * 0.01)
+    with open(path, "w") as fh:
+        fh.write("time,bid,ask\n")
+        fh.writelines(f"{1_700_000_000 + i},{q - 1e-4:.5f},{q + 1e-4:.5f}\n"
+                      for i, q in enumerate(px))
+    return path, n
+
+
+def test_two_builders_of_one_file_do_not_wipe_each_other():
+    """Two cache builds of the same file must both come out whole.
+
+    The temp directory was out + ".part" for every builder, and a build
+    deletes it on its first line -- so a second app window opening the same
+    new file deleted the first one's half-written columns underneath it.
+    Raced four times: both sides failed three of them, with "index 1199999 is
+    out of bounds for axis 0 with size 932760" from the one that mapped a
+    truncated cache, and a missing meta.json from the other.
+    """
+    import tempfile, threading
+    tmp = tempfile.mkdtemp()
+    path, n = _walk_csv(tmp)
+    was, loader.CACHE_DIR = loader.CACHE_DIR, os.path.join(tmp, "cache")
+    got = []
+    try:
+        ready = threading.Barrier(2)
+
+        def build():
+            ready.wait()
+            try:
+                meta, cols = mapped(path)
+                got.append((meta["rows"], int(cols["ts"].size)))
+            except Exception as exc:
+                got.append(f"{type(exc).__name__}: {exc}")
+
+        threads = [threading.Thread(target=build) for _ in range(2)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        # and no half-built directory left lying about
+        left = sorted(os.listdir(loader.CACHE_DIR))
+        assert all(".part" not in d for d in left), left
+    finally:
+        loader.CACHE_DIR = was
+        shutil.rmtree(tmp, ignore_errors=True)
+    assert got == [(n, n), (n, n)], got
+    print(f"  two builders of one {n:,}-row file both got {n:,} rows, nothing left over")
+
+
+def test_a_rebuilt_cache_replaces_the_old_one():
+    """Re-exporting a file must not leave its old cache behind for ever.
+
+    The folder is named after a hash of the path, size and mtime, so every
+    re-export was a new folder and the old one stayed: one 38.7 MB file
+    exported three times left three full copies, 330 MB, and nothing on disk
+    said which belonged to what.
+    """
+    import tempfile
+    tmp = tempfile.mkdtemp()
+    path, n = _walk_csv(tmp, 20_000)
+    other = os.path.join(tmp, "other.csv")
+    shutil.copyfile(path, other)
+    was, loader.CACHE_DIR = loader.CACHE_DIR, os.path.join(tmp, "cache")
+    try:
+        mapped(other)                       # a second file, which must survive
+        seen = []
+        for k in range(3):
+            os.utime(path, (1.7e9 + k * 86400, 1.7e9 + k * 86400))
+            meta, cols = mapped(path)
+            assert meta["rows"] == n, meta["rows"]
+            seen.append(cache_dir(path))
+            mine = [d for d in os.listdir(loader.CACHE_DIR)
+                    if os.path.basename(seen[-1]) == d]
+            assert mine, "the cache we just built is not there"
+        assert len(set(seen)) == 3, "a new mtime must be a new cache"
+        left = set(os.listdir(loader.CACHE_DIR))
+        assert os.path.basename(seen[-1]) in left, "the newest cache was removed"
+        assert not (left & {os.path.basename(d) for d in seen[:2]}), "stale caches kept"
+        assert os.path.basename(cache_dir(other)) in left, "another file's cache removed"
+        assert len(left) == 2, sorted(left)
+    finally:
+        loader.CACHE_DIR = was
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("  three exports of one file leave one cache, and another file's is untouched")
 
 
 if __name__ == "__main__":
