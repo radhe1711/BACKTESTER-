@@ -557,6 +557,38 @@ def test_the_bars_carry_the_spread_the_quotes_had():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+
+def test_one_second_bars_are_not_copied_and_the_window_follows_the_timeframe():
+    """At the cache's own resolution the bars are the cache, not a copy of it.
+
+    Copying them cost 56 bytes a second of trading, which on years of ticks is
+    more memory than a laptop has.  And bars.view must read the timeframe the
+    feed is on now, not the one it was opened at.
+    """
+    import engine
+    f = Feed(os.path.join(D, "EURUSD_ticks.csv"), tf=60)
+    f.i = f.n
+    f.set_tf(1)
+    assert all(f._bars[k] is f._base[k] for k in BAR_KEYS), "1s bars were copied"
+    assert np.array_equal(f.bars.view("close"), f.all_bars()["close"])
+    last = f.bar_view(f.bar_count - 3)
+    assert last["close"].size == 3 and np.isfinite(last["close"]).all()
+    sp = f.bar_spread()
+    assert sp.size == f.bar_count and (sp >= 0).all()
+    f.set_tf(60)
+    assert f.bars.view("close").size == f.bar_count, "bars window still on 1s"
+    # the sliced whole-column pass must find the same edges as one big pass
+    keep = engine.SLICE
+    try:
+        f.set_tf(5)
+        whole = np.array(f._starts)
+        engine.SLICE = 7
+        f.set_tf(5)
+        assert np.array_equal(whole, f._starts), "slicing moved a bar edge"
+    finally:
+        engine.SLICE = keep
+    print(f"  1s bars map the cache ({f._base['ts'].size:,} rows), window follows set_tf")
+
 if __name__ == "__main__":
     for fn in list(globals()):
         if fn.startswith("test_"):
