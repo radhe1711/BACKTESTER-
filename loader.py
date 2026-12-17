@@ -412,7 +412,9 @@ def open_batches(path, columns=None, batch_size=BATCH, headerless=False, block=B
     if fmt in ("feather", "json", "excel"):
         if fmt == "feather":
             import pyarrow.feather as feather
-            table = feather.read_table(path)
+            # mapped, not read: a big Arrow file is then paged in as it is
+            # converted instead of being held whole in memory first
+            table = feather.read_table(path, memory_map=True)
         elif fmt == "json":
             import pyarrow.json as paj
             table = paj.read_json(path)
@@ -576,8 +578,8 @@ class _BaseBars:
 
     Cost is one extra column set, about 48 bytes a base bar.
 
-    shortcut: only one level, so a 1-second chart still re-buckets ticks and a
-    1-month chart still reads every second of the file; add coarser levels
+    shortcut: only one level, so a 1-month chart still reads every second of
+    the file (a 1-second chart maps these columns as they are); add coarser levels
     (a minute, an hour) if either becomes the slow case.
     """
 
