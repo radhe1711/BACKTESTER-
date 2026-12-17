@@ -473,6 +473,13 @@ class TesterDialog(QtWidgets.QDialog):
         form.addRow("Market", self.market)
         form.addRow("Timeframe", self.tf)
         form.addRow("Rules", self.rules)
+        self.live = QtWidgets.QCheckBox("Forward test: trade live as the replay plays")
+        self.live.setToolTip(
+            "Off: run the whole file now and report at once (a backtest)." + chr(10)
+            + "On: the strategy is asked about each bar only once the replay has closed it," + chr(10)
+            + "from where the replay is now, so you watch it trade. Bars before that are" + chr(10)
+            + "history it can read but not trade. Stop Test reports the run so far.")
+        form.addRow("", self.live)
 
         help_text = "   ".join(f"{k}" for k, _, _ in bt.RULES)
         tip = QtWidgets.QLabel("Rules you can set:  " + help_text +
@@ -581,7 +588,8 @@ class TesterReport(QtWidgets.QDialog):
         head = QtWidgets.QLabel(
             f"{res.market}   {fmt_tf(res.tf)}   {res.bars:,} bars   "
             f"{len(res.trades):,} trades   "
-            f"run in {res.seconds:.2f}s ({res.bars / max(res.seconds, 1e-9):,.0f} bars/s)")
+            + ("forward test" if getattr(res, "live", False) else
+               f"run in {res.seconds:.2f}s ({res.bars / max(res.seconds, 1e-9):,.0f} bars/s)"))
         head.setObjectName("symbol")
 
         grid = QtWidgets.QGridLayout()
@@ -835,19 +843,28 @@ class MarketWindow(QtWidgets.QWidget):
         self._dirty = True
         self.refresh(force=True)
 
-    def set_trades(self, res):
-        """Mark a tester run on this chart.  None clears the marks."""
-        self.trades = res.trades if res is not None and res.trades else None
+    def set_trades(self, res, open_pos=None):
+        """Mark a tester run on this chart.  None clears the marks.
+
+        `open_pos` is (entry bar, entry price, long?) for a forward test that
+        is in a trade right now: its entry shows before it has an exit.
+        """
+        done = res.trades if res is not None and res.trades else []
+        self.trades = done or None
         self.trade_tf = float(res.tf) if res is not None else 0.0
-        if self.trades:
+        self._mk = {}
+        if done or open_pos:
+            ins = [(t["entry_i"], t["entry"], t["side"] == "long") for t in done]
+            if open_pos:
+                ins.append((int(open_pos[0]), float(open_pos[1]), bool(open_pos[2])))
             # one array each, built once, so a frame only slices them
             self._mk = {
-                "in_i": np.array([t["entry_i"] for t in self.trades], dtype="int64"),
-                "in_px": np.array([t["entry"] for t in self.trades]),
-                "out_i": np.array([t["exit_i"] for t in self.trades], dtype="int64"),
-                "out_px": np.array([t["exit"] for t in self.trades]),
-                "long": np.array([t["side"] == "long" for t in self.trades]),
-                "won": np.array([t["pnl"] > 0 for t in self.trades]),
+                "in_i": np.array([a for a, _, _ in ins], dtype="int64"),
+                "in_px": np.array([b for _, b, _ in ins], dtype="float64"),
+                "long": np.array([c for _, _, c in ins], dtype=bool),
+                "out_i": np.array([t["exit_i"] for t in done], dtype="int64"),
+                "out_px": np.array([t["exit"] for t in done], dtype="float64"),
+                "won": np.array([t["pnl"] > 0 for t in done], dtype=bool),
             }
             self._mk["short"] = ~self._mk["long"]
             self._mk["lost"] = ~self._mk["won"]
@@ -857,7 +874,7 @@ class MarketWindow(QtWidgets.QWidget):
 
     def _draw_trades(self, lo, hi):
         """The entries and exits inside the drawn window, and nothing else."""
-        on = (self.trades and self.view.currentText() != "Quotes"
+        on = (self._mk and self.view.currentText() != "Quotes"
               and abs(self.feed.tf - self.trade_tf) < 1e-9)
         if not on:
             if self._mk_at:
@@ -1604,6 +1621,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._test = None          # (future, feed, tf) while a tester run is on
         self._test_at = (0, 0)     # bars done, bars total
         self._test_stop = False
+        self._live = None          # a forward test in progress, see _start_live
         self._failed = []
         self._auto_chart = True
         self._watch_due = 0.0
@@ -1696,6 +1714,9 @@ class MainWindow(QtWidgets.QMainWindow):
             "Save the open files, their charts and the indicators")
         act("Tester...", self.open_tester, "Ctrl+T",
             "Run a strategy file on one market and report what it did")
+        self.a_stop_test = act("Stop Test", self.stop_live, None,
+                               "Stop the forward test and report what it did so far")
+        self.a_stop_test.setEnabled(False)
         tb.addSeparator()
         self.a_play = act("Play", self.toggle, "Space", "Start / pause the replay")
         tb.widgetForAction(self.a_play).setProperty("primary", True)
@@ -2050,6 +2071,10 @@ class MainWindow(QtWidgets.QMainWindow):
         except bt.StrategyError as exc:
             QtWidgets.QMessageBox.warning(self, "Tester", str(exc))
             return
+        if dlg.live.isChecked():
+            self._start_live(feed, tf, strategy, rules, strategy_path)
+            return
+        self.stop_live(report=False)       # one set of marks on the chart at a time
         if self._pool is None:
             self._pool = ThreadPoolExecutor(max_workers=min(16, (os.cpu_count() or 4)))
         # Off the UI thread: the loop is the user's own Python, and a long file
@@ -2066,6 +2091,112 @@ class MainWindow(QtWidgets.QMainWindow):
         # for it -- 20 seconds on a 5 M-bar file.
         self._test_stop = True
         super().closeEvent(ev)
+
+    # -- forward test ----------------------------------------------------------
+    def _start_live(self, feed, tf, strategy, rules, strategy_path, from_start=False):
+        """Trade `feed` bar by bar as the replay closes each bar.
+
+        On the UI thread, a few bars a frame, inside the frame's data step so
+        the replay's own budget slows down for a slow strategy rather than
+        dropping frames.  Trading starts at the bar the replay is on; what came
+        before is history the strategy reads but cannot trade, which is what
+        switching a strategy on in a live account looks like.
+        """
+        if self._live is not None:
+            self.stop_live(report=False)
+        own = feed if abs(feed.tf - tf) < 1e-9 else Feed(feed.path, tf=tf)
+        bars = own.all_bars()
+        bts = np.asarray(bars["ts"])
+        first = 0 if from_start else self._closed(feed, bts)
+
+        def fn(b, pos):
+            # shortcut: a bar count, not a clock, so history is never traded
+            return None if b["ts"].size <= first else strategy(b, pos)
+
+        live = bt.Live(bars, fn, rules)
+        live.res.live = True
+        live.res.tf, live.res.market = float(tf), feed.name
+        live.res.strategy = os.path.basename(strategy_path)
+        self._live = {"live": live, "feed": feed, "ts": bts, "tf": float(tf),
+                      "args": (feed, tf, rules, strategy_path), "shown": None}
+        for w in self.windows:
+            if w.feed is feed and feed.kind == "tick" and \
+                    abs(TIMEFRAMES[w.tf.currentIndex()][1] - tf) > 1e-9:
+                w.tf.setCurrentText(fmt_tf(tf))
+        self.a_stop_test.setEnabled(True)
+        self._tick_live()
+        self.statusBar().showMessage(
+            f"forward test on {feed.name}: press Play, the strategy trades each bar as it closes",
+            6000)
+        self._update_status()
+
+    @staticmethod
+    def _closed(feed, bts):
+        """How many of these bars the replay has closed so far."""
+        if feed.eof:
+            return bts.size
+        if feed.kind != "tick":
+            return feed.i                  # a bar file delivers whole bars
+        if not feed.i:
+            return 0
+        # the bar the newest tick falls in is still forming
+        now = float(feed.ts[feed.i - 1])
+        return max(0, int(np.searchsorted(bts, now, "right")) - 1)
+
+    def _tick_live(self):
+        """Trade whatever bars closed since the last frame, and show it."""
+        L = self._live
+        if L is None:
+            return
+        live, feed = L["live"], L["feed"]
+        closed = self._closed(feed, L["ts"])
+        if live.at and closed <= live.at:
+            # Restart rewound the replay.  Start over with the module loaded
+            # afresh, so anything the strategy kept in globals starts over too.
+            f, tf, rules, path = L["args"]
+            try:
+                fn = bt.load_strategy(path)
+            except bt.StrategyError as exc:
+                self.stop_live(report=False)
+                QtWidgets.QMessageBox.warning(self, "Forward test", str(exc))
+                return
+            self._start_live(f, tf, fn, rules, path, from_start=True)
+            return
+        live.advance(closed)
+        key = (len(live.res.trades), live.pos, live.entry_i)
+        if key != L["shown"]:
+            L["shown"] = key
+            open_pos = (live.entry_i, live.entry, live.pos > 0) if live.pos else None
+            for w in self.windows:
+                if w.feed is feed:
+                    w.set_trades(live.res, open_pos)
+        if live.finished:
+            self.stop_live()
+
+    def stop_live(self, report=True):
+        """End the forward test.  The marks stay on the chart."""
+        L, self._live = self._live, None
+        self.a_stop_test.setEnabled(False)
+        if L is None:
+            return
+        if report:
+            res = L["live"].snapshot()
+            rep = TesterReport(self, res, f"{res.strategy}  (forward test)")
+            rep.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+            rep.show()
+        self._update_status()
+
+    def _live_text(self):
+        L = self._live
+        if L is None:
+            return ""
+        live = L["live"]
+        cap = float(live.res.rules["capital"])
+        eq = live.equity
+        side = ("LONG" if live.pos > 0 else "SHORT") if live.pos else "FLAT"
+        at = f" {live.qty:,.6g} @ {live.entry:,.6g}" if live.pos else ""
+        return (f"   |   TEST {L['feed'].name}  {side}{at}   equity {eq:,.2f} "
+                f"({100.0 * (eq - cap) / cap:+.2f}%)   {len(live.res.trades):,} trades")
 
     def _run_test(self, feed, tf, strategy, rules, strategy_path):
         """The run itself, on a worker thread.  Touches no widget."""
@@ -2153,6 +2284,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._update_status()
 
     def clear_all(self):
+        self.stop_live(report=False)
         self.mdi.closeAllSubWindows()
         for feed in list(self.wmodel.feeds):
             self.clock.remove(feed)
@@ -2162,6 +2294,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # -- replay --------------------------------------------------------------
     def _set_mode(self, text):
         self.clock.set_mode(text.lower())
+        self._tick_live()
         for w in self.windows:
             w.refresh(force=True)
         self.statusBar().showMessage(f"clock mode: {text.lower()} - replay restarted", 4000)
@@ -2200,12 +2333,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.playing = False
         self.a_play.setText("Play")
         self.clock.step(budget=1)      # one row per feed, whatever the speed
+        self._tick_live()
         for w in self.windows:
             w.refresh()
         self._update_status()
 
     def restart(self):
         self.clock.restart()
+        self._tick_live()
         for w in self.windows:
             w.refresh(force=True)
         self._update_status()
@@ -2225,6 +2360,7 @@ class MainWindow(QtWidgets.QMainWindow):
         t0 = time.perf_counter()
         n = self.clock.step(dt_real,
                             cap=max(1, self._events // max(1, len(self.clock.feeds))))
+        self._tick_live()
         step = time.perf_counter() - t0
         # Hold the data step to ~40% of the frame and leave the rest for drawing.
         # Without this, a high speed on 500 markets asks for more events than any
@@ -2311,7 +2447,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         state = "DONE" if self.clock.done else ("PLAYING" if self.playing else "PAUSED")
         label = "sim time" if self.clock.mode == "synced" else "latest"
-        self._say(self.sim, f"{state:>7}   {label}  {fmt_time(self.clock.t)}   [{self.clock.mode}]")
+        self._say(self.sim, f"{state:>7}   {label}  {fmt_time(self.clock.t)}   "
+                            f"[{self.clock.mode}]{self._live_text()}")
         self._say(self.stats, f"{len(self.wmodel.feeds)} markets / {len(self.windows)} charts   "
                            f"{self.clock.events:,} events   {self._eps:,.0f} ev/s   "
                            f"{fmt_speed(self.clock.speed)} real time ")

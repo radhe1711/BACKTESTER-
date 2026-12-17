@@ -613,4 +613,63 @@ else:
     raise AssertionError("a file with no signal() was accepted")
 print("  tester: a file with no signal() is refused with an explanation")
 
+# ------------------------------------------------------------- forward test
+# The strategy trades as the replay plays: a bar only once it has closed, the
+# chart marks arriving with it, and the end of the file giving the backtest's
+# own trades.
+sma_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "strategies", "sma_cross.py")
+reports.clear()
+w.restart()
+w._start_live(tw.feed, 60.0, bt.load_strategy(sma_path), rules, sma_path)
+L = w._live
+assert L is not None and w.a_stop_test.isEnabled()
+assert L["live"].at == 0 and not L["live"].res.trades, "traded before the replay moved"
+mid = None
+while not tw.feed.eof:
+    w.clock.step(budget=97)
+    w._tick_live()
+    if w._live is None:
+        break
+    live = w._live["live"]
+    closed = w._closed(tw.feed, w._live["ts"])
+    assert live.at < max(closed, 1), "the strategy traded a bar that had not closed"
+    if mid is None and len(live.res.trades) >= 3:
+        mid = len(live.res.trades)
+        w._update_status()
+        assert "TEST" in w.sim.text() and "trades" in w.sim.text(), w.sim.text()
+        tw._dirty = True; tw.refresh(force=True); qa.processEvents()
+        assert marks() > 0, "no live marks on the chart"
+        # Restart rewinds, and the forward test starts over with it
+        w.restart()
+        assert w._live is not None and w._live["live"].at == 0
+        assert not w._live["live"].res.trades, "trades survived a restart"
+w._tick_live()
+assert mid, "the forward test never traded"
+assert w._live is None and not w.a_stop_test.isEnabled(), "the end of the file must end the test"
+assert len(reports) == 1, reports
+fwd = reports[0].res
+assert fwd.live and "forward test" in reports[0].windowTitle()
+assert [(t["entry_i"], t["exit_i"], t["side"]) for t in fwd.trades] == \
+       [(t["entry_i"], t["exit_i"], t["side"]) for t in res.trades], "forward test != backtest"
+assert np.allclose([t["pnl"] for t in fwd.trades], [t["pnl"] for t in res.trades])
+
+# Started mid-file, it trades nothing before the bar it was switched on at,
+# and Stop Test reports what it has so far.
+reports.clear()
+w.restart()
+w.clock.step(budget=tw.feed.n // 2)
+start = w._closed(tw.feed, np.asarray(tw.feed.all_bars()["ts"]))
+w._start_live(tw.feed, 60.0, bt.load_strategy(sma_path), rules, sma_path)
+for _ in range(20):
+    w.clock.step(budget=97)
+    w._tick_live()
+part = w._live["live"]
+assert all(t["entry_i"] > start for t in part.res.trades), "history was traded"
+w.stop_live()
+assert w._live is None and len(reports) == 1
+assert "forward test stopped" in reports[0].res.note, reports[0].res.note
+assert reports[0].res.equity.size == part.at + 1
+print(f"  forward test: {len(fwd.trades)} trades bar by bar, same as the backtest; "
+      "restart starts it over; a mid-file start trades no history; Stop reports")
+
 print(chr(10) + "all checks passed")

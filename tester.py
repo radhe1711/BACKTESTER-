@@ -265,23 +265,38 @@ def run(bars, signal, rules, progress=None):
     waiting at 1m bars and hours at 1s; raise the timeframe, or move the loop
     into numpy for the vectorisable case, if that becomes the complaint.
     """
-    import time
-    t0 = time.perf_counter()
     # Any rule the caller left out is its default.  parse_rules always hands
     # over the full set, but run() is also called with a dict built by hand,
     # and a missing key should be the default and not a KeyError halfway in.
-    rules = {**DEFAULTS, **rules}
-    res = Result(rules)
+    res = Result({**DEFAULTS, **rules})
+    for _ in _steps(res, bars, signal, progress):
+        pass
+    return res
+
+
+def _steps(res, bars, signal, progress=None):
+    """The run itself, one bar at a time: yields (i, pos, qty, entry, entry_i)
+    once bar i has played out and the strategy has been asked about it.
+
+    A generator so that the backtest and the forward test are one loop and
+    cannot drift apart: run() drains it at once, Live pulls a bar only when the
+    replay has closed it.  Nothing in a step reads a price past bar i.
+    """
+    import time
+    t0 = time.perf_counter()
+    rules = res.rules
     cols = {k: np.asarray(bars[k], dtype="float64") for k in BAR_KEYS}
     ts, op, hi, lo, cl, vl = (cols["ts"], cols["open"], cols["high"],
                               cols["low"], cols["close"], cols["vol"])
     n = ts.size
     res.bars = n
     res.ts, res.equity = ts, np.empty(n)
+    if n:
+        res.equity[0] = float(rules["capital"])  # a live run reads it before the end
     if n < 2:
         res.equity = np.full(n, float(rules["capital"]))
         res.note = "needs at least two bars"
-        return res
+        return
 
     size, pct_size = str(rules["size"]).strip(), str(rules["size"]).strip().endswith("%")
     size = _pct(size, "size")
@@ -526,6 +541,7 @@ def run(bars, signal, rules, progress=None):
                 halted = f"stopped at bar {i:,}: cancelled"
                 res.equity[i:] = eq
                 break
+        yield i, pos, qty, entry, entry_i
 
     else:
         if pos:                           # the file ran out while in a trade
@@ -535,7 +551,67 @@ def run(bars, signal, rules, progress=None):
     res.equity[0] = float(rules["capital"])
     res.note = halted
     res.seconds = time.perf_counter() - t0
-    return res
+
+
+class Live:
+    """A forward test: the same run, but a bar is traded only once it has closed.
+
+    The replay owns the pace.  Each frame the caller says how many bars have
+    closed so far, and the strategy is asked about those and nothing more, so
+    it trades the market as it unfolds instead of knowing the whole file up
+    front.  The loop is run()'s own (see _steps), so a forward test that
+    reaches the end of the file gives the same trades as a backtest of it.
+
+    shortcut: the `max gap` rule measures "a bar" by the median spacing of the
+    whole file, which a live trader could only estimate; it is off by default.
+    """
+
+    def __init__(self, bars, signal, rules):
+        self.res = Result({**DEFAULTS, **rules})
+        self.n = int(np.asarray(bars["ts"]).size)
+        self._it = _steps(self.res, bars, signal)
+        self.at = 0               # the last bar traded; bar 0 only opens the file
+        self.pos = self.qty = self.entry = 0.0
+        self.entry_i = 0
+        self.finished = self.n < 2
+        if self.finished:
+            for _ in self._it:
+                pass
+
+    def advance(self, closed):
+        """Trade every bar up to `closed` (a count).  Returns True if anything moved.
+
+        `closed` equal to the bar count means the file is over: the last bar is
+        traded and an open position leaves at its close, as a backtest does.
+        """
+        moved = False
+        while not self.finished and (self.at + 1 < closed or closed >= self.n):
+            try:
+                self.at, pos, self.qty, self.entry, self.entry_i = next(self._it)
+                self.pos = pos
+            except StopIteration:
+                self.finished = True
+                self.pos = self.qty = 0.0
+            moved = True
+        return moved
+
+    @property
+    def equity(self):
+        return float(self.res.equity[self.at]) if self.res.equity.size else 0.0
+
+    def snapshot(self):
+        """The run so far as a Result, for the report and the CSVs."""
+        if self.finished:
+            return self.res
+        r = Result(self.res.rules)
+        r.__dict__.update(self.res.__dict__)
+        k = self.at + 1
+        r.ts, r.equity, r.bars = self.res.ts[:k], self.res.equity[:k], k
+        r.trades = list(self.res.trades)
+        r.note = "forward test stopped at bar {:,} of {:,}".format(k, self.n) + (
+            f"; still {'long' if self.pos > 0 else 'short'} {self.qty:,.6g} "
+            f"from {self.entry:,.6g}, marked at the close" if self.pos else "")
+        return r
 
 
 def _hour_mode(stamps, zone="UTC"):

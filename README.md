@@ -110,6 +110,23 @@ you what it did. It asks for two things: a strategy file, and the rules to
 trade it under. The rules are optional -- there are defaults for all of them --
 and you can type them into the box instead of keeping a file.
 
+### Backtest or forward test
+
+By default the tester runs the whole file at once and shows the report: a
+backtest. Tick **Forward test: trade live as the replay plays** and it trades
+the market as the replay unfolds instead. Press Play and the strategy is asked
+about each bar only when the replay has closed it, fills at the next bar's
+open as it arrives, and the entries and exits land on the chart as they
+happen. The status bar shows the live position, equity and trade count.
+
+- It starts trading at the bar the replay is on. The bars before that are
+  history the strategy can read but not trade, as when you switch a strategy
+  on in a live account. Restart rewinds it with the replay and starts over.
+- Speed, Pause and Step work as usual: the strategy keeps pace with the replay.
+- **Stop Test** ends it and opens the report of what it did so far. Reaching
+  the end of the file does the same. The same file played to the end gives
+  exactly the backtest's trades, because both run the one loop.
+
 ### The strategy file
 
 Ordinary Python with one function in it. `strategies/sma_cross.py` is a working
