@@ -654,5 +654,41 @@ for bad in ("report timezone = Mars/Olympus", "no trade = 9am-5pm",
 print(f"  {utc[1].split(',')[2]} UTC reads as {kolkata[1].split(',')[2]} in Kolkata, "
       "and the header says which")
 
+# ---------------------------------------------------------------- forward test
+print("test_a_forward_test_trades_only_closed_bars_and_matches_the_backtest")
+from engine import Feed
+nifty = Feed(os.path.join(D, "NIFTY_1min.parquet"), tf=300.0).all_bars()
+nifty = {k: v[:3000] for k, v in nifty.items()}
+sma = T.load_strategy(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "strategies", "sma_cross.py"))
+fr = rules(size="10%", stop_loss="1%", take_profit="2%", commission="0.01")
+want = T.run(nifty, sma, fr)
+seen = []
+
+
+def watched(b, pos):
+    seen.append(b["close"].size)
+    return sma(b, pos)
+
+
+live = T.Live(nifty, watched, fr)
+assert not live.advance(1), "one closed bar is only the file opening"
+for closed in range(2, live.n, 7):         # the replay hands over bars unevenly
+    live.advance(closed)
+    assert max(seen) <= closed, f"the strategy saw bar {max(seen)} with {closed} closed"
+    assert live.at == closed - 1 and not live.finished
+    assert len(live.snapshot().equity) == closed
+mid = live.snapshot()
+assert len(mid.trades) < len(want.trades) and "forward test stopped" in mid.note
+live.advance(live.n)                        # the file is over
+assert live.finished and live.res.note == want.note
+got = live.res
+assert len(got.trades) == len(want.trades), (len(got.trades), len(want.trades))
+for a, b in zip(got.trades, want.trades):
+    assert {k: a[k] for k in a} == {k: b[k] for k in b}, (a, b)
+assert np.array_equal(got.equity, want.equity)
+print(f"  {len(got.trades):,} trades, bar by bar, identical to the backtest; "
+      f"the strategy never saw an open bar")
+
 
 print("\nall checks passed")
