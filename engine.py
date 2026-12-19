@@ -23,6 +23,7 @@ from loader import aggregate, mapped
 GAP_SKIP = 20.0
 TICK_KEYS = ("ts", "bid", "ask", "close", "vol", "price")
 BAR_KEYS = ("ts", "open", "high", "low", "close", "vol")
+SLICE = 1 << 22          # rows a whole-column pass takes at once
 
 
 class Window:
@@ -110,10 +111,18 @@ class Feed:
         b0 = int(np.floor(ts[0] / self.tf))
         nb = int(np.floor(ts[-1] / self.tf)) - b0 + 1
         if nb <= 0 or nb * n.bit_length() >= n:
-            bucket = np.floor(ts / self.tf)
-            # != on neighbours costs one byte a tick; np.diff on the same
-            # column cost eight, and only the sign of the change is wanted
-            return np.concatenate(([0], np.flatnonzero(bucket[1:] != bucket[:-1]) + 1))
+            # A slice at a time: the whole column at once allocated 17 bytes a
+            # row of temporaries, 2.6 GB on a 150 M-row column, on top of the
+            # bars themselves -- enough to take a short timeframe on a long
+            # file past what a laptop has.  Each slice starts one row early so
+            # a change on its first row is still seen.
+            # != on neighbours costs one byte a row; np.diff cost eight.
+            parts = [np.zeros(1, dtype="int64")]
+            for a in range(0, n, SLICE):
+                lo = max(a - 1, 0)
+                bucket = np.floor(np.asarray(ts[lo:a + SLICE]) / self.tf)
+                parts.append(np.flatnonzero(bucket[1:] != bucket[:-1]) + (lo + 1))
+            return np.concatenate(parts)
         edges = (b0 + np.arange(nb, dtype="int64")) * self.tf
         idx = np.searchsorted(ts, edges, side="left")
         ext = np.empty(nb + 1, dtype=idx.dtype)
@@ -129,6 +138,15 @@ class Feed:
         the first tick of the first second is the open -- and test_engine.py
         asserts that on every timeframe rather than trusting the argument.
         """
+        if self.tf == self._base_tf:
+            # One base bar is one bar, so the cache already holds this
+            # timeframe: map it rather than copy it.  Copying cost 56 bytes a
+            # second of trading -- 8 GB for ten years of ticks at 1s -- and
+            # aggregate() would only have handed back the same numbers.
+            # _starts stays float64 like every cache column; exact to 2**53.
+            self._starts = self._base["i"]
+            self._bars = {k: self._base[k] for k in BAR_KEYS}
+            return
         bts = self._base["ts"]
         s = self._bar_starts(bts)
         if not s.size:
@@ -208,7 +226,7 @@ class Feed:
         # rather than from the cached aggregate.  Skipped when the window ends
         # before it.
         if k > start:
-            p = np.asarray(self.c["price"][self._starts[k - 1]:self.i])
+            p = np.asarray(self.c["price"][int(self._starts[k - 1]):self.i])
             if p.size:
                 out["open"][-1], out["close"][-1] = p[0], p[-1]
                 out["high"][-1], out["low"][-1] = np.nanmax(p), np.nanmin(p)
@@ -233,11 +251,16 @@ class Feed:
             return None
         if self._spread_tf == self.tf and self._spread is not None:
             return self._spread
-        at = np.asarray(self._starts, dtype="int64")
-        sp = (np.asarray(self.c["ask"])[at] - np.asarray(self.c["bid"])[at]).astype("float64")
-        # A missing or crossed quote is not a spread; charging a negative one
-        # would pay the trader for crossing it.
-        self._spread = np.where(np.isfinite(sp) & (sp > 0.0), sp, 0.0)
+        ask, bid = np.asarray(self.c["ask"]), np.asarray(self.c["bid"])
+        out = np.empty(len(self._starts))
+        # In slices, so the temporaries stay small however many bars there are.
+        for a in range(0, out.size, SLICE):
+            at = np.asarray(self._starts[a:a + SLICE], dtype="int64")
+            sp = ask[at] - bid[at]
+            # A missing or crossed quote is not a spread; charging a negative
+            # one would pay the trader for crossing it.
+            out[a:a + SLICE] = np.where(np.isfinite(sp) & (sp > 0.0), sp, 0.0)
+        self._spread = out
         self._spread_tf = self.tf
         return self._spread
 
@@ -263,6 +286,11 @@ class Feed:
         self.tf = float(tf)
         self._spread = self._spread_tf = None
         self._build_bars()
+        if self.kind == "tick":
+            # The Window holds the dict it was given: without this it kept
+            # reading the bars of the timeframe the feed was opened at, and
+            # kept them alive in memory as well.
+            self.bars = Window(self._bars, self._bar_count)
 
     # -- cursor --------------------------------------------------------------
     @property
