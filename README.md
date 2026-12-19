@@ -398,7 +398,7 @@ Nothing is held in memory that grows with the file. The first open converts it
 once into float64 columns on disk, which are then memory-mapped, and the chart
 reads only the bars it draws.
 
-Three things used to scale with the whole file and no longer do.
+Four things used to scale with the whole file and no longer do.
 
 **Changing the timeframe** re-bucketed every tick. The cache now also writes
 second-resolution bars while it converts, and a timeframe change aggregates
@@ -422,6 +422,14 @@ per frame. On 4 M ticks spanning 8 years -- 2.58 M one-minute bars -- that was
 chart could not hold a frame whatever else was switched off. It now asks for
 the window it draws: 0.01 ms. With **Follow** off the window comes off the
 viewbox rather than being the whole file.
+
+**Short timeframes** copied every bar out of the cache into memory. At 1s that
+is one bar per second of trading, so ten years of ticks needed about 8 GB held
+and more than 10 GB while building, enough to bring down a 16 GB machine. 1s
+bars are now the cache's own second bars, read in place, and the bigger passes
+work in slices. On 40 M ticks, switching to 1s went from 1.6 s and 968 MB held
+(2.3 GB peak) to instant and about nothing; the tester at 1s peaks at 2.3 GB
+instead of 3.4 GB. Feather and Arrow input is memory-mapped too, not read whole.
 
 **The first conversion** is one pass over the data at roughly 150 MB/s per
 file, run on a worker thread so the window stays live, with the row count
@@ -635,6 +643,7 @@ repaints/s on the integrated chip either way.
   starts over.
 - Base bars are one level, a second each. A sub-second chart still re-buckets
   the ticks, and a monthly one still reads every second in the file.
+- `.json` and `.xlsx` input is read whole into memory before it is cached.
 - Oscillator panes split the window height evenly, so a dozen at once leaves
   each a sliver.
 - `Chg %` is against the previous day's close, so a file whose first day is its
