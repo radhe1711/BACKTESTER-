@@ -559,7 +559,7 @@ impl Report {
         if r.latency > 0.0 && (self.bars.tf == TICK || self.bars.starts.is_some()) { costs.push(format!("latency {} ms", g(r.latency * 1000.0, 6))) }
         // A backtest that charges nothing is the easiest way to believe in an
         // edge that is not there, so say so.
-        let costs = if costs.is_empty() { "NONE -- every fill was at the mid".into() } else { costs.join(", ") };
+        let costs = if costs.is_empty() { "NONE: filled at the mid".into() } else { costs.join(", ") };
         vec![
             ("Net profit", format!("{}   ({:+.2}%)", commas(m.net, 2), m.return_pct)),
             ("Buy and hold", or(m.hold_pct, format!("{:+.2}%", m.hold_pct))),

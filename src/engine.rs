@@ -254,6 +254,9 @@ impl Feed {
 
     pub fn price(&self) -> f64 { self.last().map_or(f64::NAN, |l| l.close) }
 
+    /// The price now, or this one before there is any.
+    pub fn price_or(&self, x: f64) -> f64 { let p = self.price(); if p.is_finite() { p } else { x } }
+
     pub fn quote(&self, side: &Option<Col>) -> f64 {
         match (side, self.i) { (Some(c), i) if i > 0 => c[i - 1], _ => f64::NAN }
     }

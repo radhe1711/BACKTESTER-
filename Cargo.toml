@@ -45,7 +45,7 @@ zstd = "0.13"
 winresource = "0.1"
 
 [dev-dependencies]
-egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
+egui_kittest = { version = "0.38", features = ["wgpu", "eframe"] }
 tempfile = "3"
 
 [profile.release]
