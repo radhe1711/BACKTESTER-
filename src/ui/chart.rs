@@ -22,7 +22,10 @@ const SHOW: (f64, f64) = (20.0, 200_000.0);         // bars on screen, least and
 pub struct Marks { pub tf: f64, pub trades: Arc<Vec<Trade>>, pub open: Option<Position> }
 
 pub struct Chart {
-    pub feed: usize, pub tf: f64, pub follow: bool, pub inds: Vec<(String, usize)>, pub marks: Option<Marks>,
+    pub feed: usize, pub tf: f64,
+    /// The size a tick chart's candles have, also while it shows the ticks.
+    pub candle: f64,
+    pub follow: bool, pub inds: Vec<(String, usize)>, pub marks: Option<Marks>,
     /// Where to put the window on the next frame.
     pub place: Option<(Rect, u8)>,
     pub open: bool,
@@ -57,7 +60,9 @@ fn scale(r: Rect, (lo, hi): (f64, f64)) -> impl Fn(f64) -> f32 {
 
 impl Chart {
     pub fn new(feed: usize, f: &Feed) -> Chart {
-        Chart { feed, tf: f.native.tf, follow: true, inds: vec![], marks: None, place: None, open: true, bars: f.bars(f.native.tf), coming: None,
+        // ticks with no bid and ask have no quotes to show: straight to candles
+        let tf = if f.kind == Kind::Tick && !quoted(f) { 60.0 } else { f.native.tf };
+        Chart { feed, tf, candle: 60.0, follow: true, inds: vec![], marks: None, place: None, open: true, bars: f.bars(tf), coming: None,
             show: 240.0, right: 0.0, range: None, partial: Partial::default(), lines: vec![], lines_for: (0, 0, 0), lines_at: Instant::now(), ask_indicators: false }
     }
 
@@ -66,6 +71,7 @@ impl Chart {
     pub fn set_tf(&mut self, f: &Feed, tf: f64, ctx: &egui::Context) {
         if tf == self.tf { return }
         self.tf = tf;
+        if tf != TICK { self.candle = tf }
         let (send, take) = channel();
         let (make, ctx) = (f.maker(tf), ctx.clone());
         rayon::spawn(move || { let _ = send.send(make()); ctx.request_repaint(); });
@@ -98,6 +104,14 @@ impl Chart {
                     }
                 });
                 super::named(&r.response, "Timeframe");
+                if f.kind == Kind::Tick {
+                    let ticks = if quoted(f) { "Quotes" } else { "Ticks" };
+                    let r = egui::ComboBox::from_id_salt("view").width(76.0).selected_text(if tf == TICK { ticks } else { "Candles" }).show_ui(ui, |ui| {
+                        if ui.selectable_label(tf == TICK, ticks).clicked() { tf = TICK }
+                        if ui.selectable_label(tf != TICK, "Candles").on_hover_text("Built from the ticks, forming as each one arrives").clicked() && tf == TICK { tf = self.candle }
+                    });
+                    super::named(&r.response, "View");
+                }
                 self.set_tf(f, tf, ui.ctx());
             });
         });
@@ -226,7 +240,7 @@ impl Chart {
                 on.add(Shape::line(pts, Stroke::new(1.2, c)));
             };
             match quotes {
-                Some((bid, ask)) => { step(&|i| bid[i], t.up); step(&|i| ask[i], t.down) }
+                Some((bid, ask)) => { step(&|i| bars.close[i], t.accent.gamma_multiply(0.45)); step(&|i| bid[i], t.up); step(&|i| ask[i], t.down) }
                 None if bin == 1 => step(&|i| bars.close[i], t.accent),
                 None => {
                     let pts = cells.iter().flat_map(|(i, c)| c.map(|p| pos2(x(*i), y(p)))).collect();
@@ -395,6 +409,8 @@ impl Chart {
         }
     }
 }
+
+fn quoted(f: &Feed) -> bool { f.bid.is_some() && f.ask.is_some() }
 
 fn value_axis(p: &Painter, r: Rect, (lo, hi): (f64, f64), digits: usize, t: &Theme) {
     let step = nice((hi - lo) * 34.0 / r.height().max(1.0) as f64);

@@ -42,6 +42,7 @@ Files are optional. `--light` gives the same colours in daylight.
 | Clock | Independent or Synced (see below) |
 | Mouse wheel on a chart | zoom |
 | Drag a chart | look back; double-click to follow the newest bar again |
+| View, per tick chart | Quotes (every bid and ask) or Candles, built from the ticks as they arrive |
 | Timeframe, per chart | the file's own to start with, or any larger one |
 | Ctrl+W | the watch list; double-click a market to chart it |
 | Ctrl+G | the Wall, every market as one line; double-click a cell to chart it |
@@ -49,7 +50,7 @@ Files are optional. `--light` gives the same colours in daylight.
 ## How the replay runs
 
 **On the file's own timeframe.** A chart opens on the bars the file holds, or
-on every tick if it holds ticks. Larger timeframes are built from those.
+on every tick if it holds ticks. **View** turns a tick chart into candles. Larger timeframes are built from those.
 
 **In real time.** At 1x a second of market takes a second. A 5-minute candle
 takes 5 minutes to form, and a tick arrives as long after the last one as it

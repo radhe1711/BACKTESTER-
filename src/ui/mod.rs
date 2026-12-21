@@ -184,7 +184,7 @@ impl App {
 
     pub fn workspace(&self) -> Value {
         let charts: Vec<Value> = self.charts.iter().map(|c| json!({
-            "path": self.feeds[c.feed].path, "tf": c.tf, "view": if c.tf == TICK { "Quotes" } else { "Candles" }, "follow": c.follow, "indicators": c.inds,
+            "path": self.feeds[c.feed].path, "tf": if c.tf == TICK { c.candle } else { c.tf }, "view": if c.tf == TICK { "Quotes" } else { "Candles" }, "follow": c.follow, "indicators": c.inds,
         })).collect();
         json!({ "version": 1, "files": self.feeds.iter().map(|f| &f.path).collect::<Vec<_>>(), "indicators": self.indicators,
                 "speed": 1 + (self.clock.speed.log10() / 6.0 * 99.0).round() as i64, "multiple": self.clock.speed,
@@ -223,8 +223,9 @@ impl App {
             let Some(k) = self.feeds.iter().position(|f| norm(&f.path) == path) else { continue };
             let i = self.open_chart(k);
             let (f, ch) = (&self.feeds[k], &mut self.charts[i]);
-            // the Python versions had a view and a timeframe where this has one box
-            let tf = if c["view"] == "Quotes" { TICK } else { c["tf"].as_f64().unwrap_or(f.native.tf) };
+            let size = c["tf"].as_f64().filter(|x| *x > 0.0 && f.timeframes().contains(x));
+            if let Some(x) = size { ch.candle = x }
+            let tf = if c["view"] == "Quotes" { TICK } else { size.unwrap_or(f.native.tf) };
             if f.timeframes().contains(&tf) { ch.set_tf(f, tf, &egui::Context::default()) }
             if c["follow"] == false { ch.set_follow(false, f) }
             let own = indicator_list(&c["indicators"]);

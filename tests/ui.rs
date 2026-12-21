@@ -62,6 +62,20 @@ fn the_window_does_what_it_says() {
     wait(&mut h, |h| h.query_by_label_contains("PAUSED").is_some());
     shot(&mut h, "2-played");
 
+    // the ticks as candles, and back
+    let is = |h: &Harness<'static, App>| { let c = &h.state().workspace()["charts"]; c.as_array().unwrap().iter().find(|c| c["path"].as_str().unwrap().ends_with("TICKS.csv")).map(|c| (c["view"].clone(), c["tf"].clone())).unwrap() };
+    assert_eq!(is(&h), ("Quotes".into(), 60.0.into()));
+    for want in ["Candles", "Quotes"] {
+        h.get_by_label("View").click();
+        h.run_steps(3);
+        h.get_by_label(want).click();
+        h.run_steps(3);
+        std::thread::sleep(Duration::from_millis(100));
+        h.run_steps(3);
+        assert_eq!(is(&h), (want.into(), 60.0.into()));
+        if want == "Candles" { shot(&mut h, "2-ticks-as-candles") }
+    }
+
     h.key_press_modifiers(Modifiers::COMMAND, Key::I);
     h.run_steps(3);
     h.get_by_label("RSI").click();
@@ -128,6 +142,6 @@ fn the_window_does_what_it_says() {
     h.state_mut().restore_workspace(old, &ctx).unwrap();
     wait(&mut h, |h| h.query_by_label_contains("2 markets / 1 charts").is_some());
     let now = h.state().workspace();
-    assert_eq!((&now["charts"][0]["tf"], &now["charts"][0]["follow"], &now["mode"], &now["speed"]), (&0.0.into(), &false.into(), &"Synced".into(), &40.into()));
+    assert_eq!((&now["charts"][0]["view"], &now["charts"][0]["tf"], &now["charts"][0]["follow"], &now["mode"], &now["speed"]), (&"Quotes".into(), &60.0.into(), &false.into(), &"Synced".into(), &40.into()));
     assert_eq!(now["indicators"], serde_json::json!([["RSI", 9]]));
 }
