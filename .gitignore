@@ -93,3 +93,6 @@ build/
 dist/
 installer_out/
 *.manifest
+
+# Rust
+/target/

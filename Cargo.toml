@@ -1,0 +1,57 @@
+[package]
+name = "market-replay"
+version = "1.0.0"
+edition = "2024"
+description = "Replays historical market data in real time, and tests strategies on it"
+default-run = "MarketReplay"
+
+[lib]
+name = "market_replay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "MarketReplay"
+path = "src/main.rs"
+
+[[bin]]
+name = "backtest"
+path = "src/bin/backtest.rs"
+
+[dependencies]
+arrow = { version = "60", default-features = false, features = ["ipc", "ipc_compression"] }
+blake2 = "0.10"
+brotli = "8"
+bzip2 = "0.6"
+calamine = { version = "0.40", features = ["dates"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono-tz = "0.10"
+crossbeam-channel = "0.5"
+# wgpu, not OpenGL: on Windows that is Direct3D 12, which every machine has,
+# including a virtual one with no graphics driver.
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
+flate2 = "1"
+lz4_flex = "0.12"
+memmap2 = "0.9"
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "lz4", "flate2-rust_backend", "brotli"] }
+# Strategies are still .py files, so the program carries a Python for them and
+# only them. abi3: one build runs on any Python from 3.11 up.
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+rayon = "1.12"
+rfd = "0.18"
+serde_json = { version = "1", features = ["preserve_order"] }
+zstd = "0.13"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu", "snapshot"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+debug = false
+
+[profile.dev]
+opt-level = 1
