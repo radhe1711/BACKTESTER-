@@ -88,7 +88,7 @@ fn latency_delays_the_fill() {
 #[test]
 fn a_forward_test_gives_the_backtests_trades() {
     let rows: Vec<[f64; 4]> = (0..500).map(|i| { let p = 100.0 + (i as f64 / 9.0).sin() * 8.0; [p, p + 1.0, p - 1.0, p + 0.3] }).collect();
-    let want = || Box::new(|done: usize, _| Ok(Some((if done / 13 % 2 == 0 { 1 } else { -1 }, 1.0)))) as Box<dyn Signal>;
+    let want = || Box::new(|done: usize, _| Ok(Some((if (done / 13).is_multiple_of(2) { 1 } else { -1 }, 1.0)))) as Box<dyn Signal>;
     let rules = || Rules::parse("stop loss=3\ntake profit=4\nsize=50%").unwrap().0;
     let s = || Series { bars: Arc::new(bars(&rows)), spread: None, ticks: None };
     let mut a = Run::new(s(), want(), rules(), 0);

@@ -1,8 +1,8 @@
 ; Inno Setup script for Market Replay.  Compiled by .github/workflows/release.yml.
 ;   iscc /DAppVersion=0.3.0 installer\MarketReplay.iss
 ;
-; It installs the PyInstaller folder build, so the machine needs no Python and
-; no pip.  AppId is a fixed GUID: keep it, because it is how Windows knows an
+; It installs the folder the workflow put together: the program and a Python of
+; its own for the strategies, so the machine needs neither.  AppId is a fixed GUID: keep it, because it is how Windows knows an
 ; install is an upgrade of the same program and not a second copy.
 
 #ifndef AppVersion
@@ -40,6 +40,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"
+
+; 0.7.0 and before were Python programs with a different folder inside.
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\_internal"
+Type: filesandordirs; Name: "{app}\Lib"
 
 [Files]
 Source: "..\dist\MarketReplay\*"; DestDir: "{app}"; \

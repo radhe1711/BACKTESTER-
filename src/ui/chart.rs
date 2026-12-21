@@ -24,7 +24,7 @@ pub struct Marks { pub tf: f64, pub trades: Arc<Vec<Trade>>, pub open: Option<Po
 pub struct Chart {
     pub feed: usize, pub tf: f64, pub follow: bool, pub inds: Vec<(String, usize)>, pub marks: Option<Marks>,
     /// Where to put the window on the next frame.
-    pub place: Option<Rect>,
+    pub place: Option<(Rect, u8)>,
     pub open: bool,
     bars: Arc<Bars>, coming: Option<Receiver<Arc<Bars>>>,
     show: f64,                      // bars across the chart
@@ -181,7 +181,7 @@ impl Chart {
         // prices in view, a bin of bars to every three pixels at most
         let per = if bars.tf == TICK { 1.0 } else { 3.0 };
         let bin = ((self.show * per / plot_w as f64).ceil() as usize).max(1);
-        let quotes = (bars.tf == TICK && bin == 1).then(|| (f.bid.as_deref(), f.ask.as_deref())).and_then(|(b, a)| Some((b?, a?)));
+        let quotes = (bars.tf == TICK && bin == 1).then_some((f.bid.as_deref(), f.ask.as_deref())).and_then(|(b, a)| Some((b?, a?)));
         let mut cells: Vec<(f64, [f64; 4])> = vec![];           // middle, open high low close
         let mut i = lo;
         while i < hi {
@@ -249,10 +249,8 @@ impl Chart {
 
         self.indicators(&v, lo, hi);
         let mut used = [0usize; 64];
-        let mut colour = 0;
-        for (which, (label, line)) in &self.lines {
+        for (colour, (which, (label, line))) in self.lines.iter().enumerate() {
             let c = t.curves[colour % t.curves.len()];
-            colour += 1;
             let (name, _) = &self.inds[*which];
             let start = hi.saturating_sub(line.len());
             let at = |i: usize| i.checked_sub(start).and_then(|k| line.get(k)).copied().unwrap_or(f64::NAN);

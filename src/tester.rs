@@ -231,6 +231,7 @@ impl Run {
     fn enter(&mut self, px: f64, i: usize, ts: f64, side: i32, mult: f64) {
         let px = self.fill(px, side, i);
         let r = &self.rules;
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]             // no price, or not one to trade at
         if !(px > 0.0) { return }
         let mut qty = mult * if r.size_pct { self.realized * r.size / 100.0 / px } else { r.size * if r.lot > 0.0 { r.lot } else { 1.0 } };
         if r.max_exposure > 0.0 { qty = qty.min(self.realized * r.max_exposure / 100.0 / px) }

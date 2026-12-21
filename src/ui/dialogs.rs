@@ -75,7 +75,9 @@ impl TesterBox {
                 ui.label("Market");
                 let was = self.feed;
                 let r = egui::ComboBox::from_id_salt("market").width(300.0).selected_text(&feeds[self.feed].name).show_ui(ui, |ui| {
-                    for (i, f) in feeds.iter().enumerate() { ui.selectable_value(&mut self.feed, i, &f.name); }
+                    let mut by_name: Vec<usize> = (0..feeds.len()).collect();
+                    by_name.sort_by_cached_key(|i| feeds[*i].name.to_lowercase());
+                    for i in by_name { ui.selectable_value(&mut self.feed, i, &feeds[i].name); }
                 });
                 super::named(&r.response, "Market");
                 if self.feed != was { self.choose(self.feed, feeds, charts) }

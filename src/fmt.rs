@@ -50,6 +50,7 @@ pub fn stamp(t: f64, zone: Tz) -> String {
 
 /// A duration a person reads at a glance.
 pub fn span(sec: f64) -> String {
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]                 // NaN is none too
     if !(sec > 0.0) { return "none".into() }
     let s = sec as u64;
     let (d, h, m) = (s / 86400, s % 86400 / 3600, s % 3600 / 60);

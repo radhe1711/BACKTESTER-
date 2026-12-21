@@ -30,6 +30,9 @@ const DATA: &[&str] = &["csv", "txt", "tsv", "parquet", "pq", "feather", "arrow"
     "gz", "zst", "bz2", "lz4"];
 /// What a slow strategy may take of one frame before the replay waits for it.
 const TEST_SLICE: Duration = Duration::from_millis(8);
+/// Frames a chart is held to its tile.  A window is kept on screen by the size
+/// it had the frame before, so one frame would put a shrinking one off its spot.
+const SETTLE: u8 = 3;
 const SPEED_MAX: f64 = 1e6;
 
 struct Job { path: PathBuf, rows: AtomicU64 }
@@ -90,6 +93,8 @@ pub struct App {
     tester: Option<TesterBox>, ind_box: Option<IndicatorsBox>, tester_memory: Option<TesterBox>,
     errors: Vec<String>, note: (String, Instant),
     picked: usize,
+    /// The feeds by name: they arrive in whatever order they were ready.
+    order: Vec<usize>,
 }
 
 fn norm(p: &Path) -> PathBuf { abspath(p) }
@@ -105,7 +110,7 @@ impl App {
             theme, feeds: vec![], clock: Clock::default(), charts: vec![], indicators: vec![], playing: false, last_frame: Instant::now(), rate: 0.0,
             loader: Loader::new(), auto_chart: false, restore: None, wall: false, watch: true, central: Rect::NOTHING,
             testing: None, live: None, reports: vec![], tester: None, ind_box: None, tester_memory: None,
-            errors: vec![], note: (String::new(), Instant::now()), picked: 0,
+            errors: vec![], note: (String::new(), Instant::now()), picked: 0, order: vec![],
         };
         a.load(files, &cc.egui_ctx);
         a
@@ -144,6 +149,10 @@ impl App {
                 Err(e) => self.errors.push(format!("{}: {e}", path.file_name().unwrap_or_default().to_string_lossy())),
             }
         }
+        if any {
+            self.order = (0..self.feeds.len()).collect();
+            self.order.sort_by_cached_key(|i| self.feeds[*i].name.to_lowercase());
+        }
         if any && !self.loading() {
             if self.restore.is_some() { self.finish_workspace() }
             else if self.charts.is_empty() && !self.feeds.is_empty() { self.wall = true }
@@ -155,6 +164,7 @@ impl App {
         if let Some(t) = self.testing.take() { t.stop.store(true, Relaxed) }
         self.charts.clear();
         self.feeds.clear();
+        self.order.clear();
         self.clock.restart(&mut []);
         self.playing = false;
         self.picked = 0;
@@ -232,7 +242,7 @@ impl App {
         let mut c = Chart::new(feed, &self.feeds[feed]);
         c.set_indicators(self.indicators.clone());
         let k = (self.charts.len() % 8) as f32;
-        c.place = Some(Rect::from_min_size(self.central.min + vec2(24.0, 24.0) * k, vec2(760.0, 420.0)));
+        c.place = Some(Rect::from_min_size(self.central.min + vec2(24.0, 24.0) * k, vec2(760.0, 420.0))).map(|r| (r, SETTLE));
         self.charts.push(c);
         self.charts.len() - 1
     }
@@ -255,13 +265,13 @@ impl App {
         for (i, c) in self.charts.iter_mut().enumerate() {
             let in_row = if i / cols == rows - 1 { n - cols * (rows - 1) } else { cols };
             let w = r.width() / in_row as f32;
-            c.place = Some(Rect::from_min_size(r.min + vec2((i % cols) as f32 * w, (i / cols) as f32 * h), vec2(w, h)));
+            c.place = Some(Rect::from_min_size(r.min + vec2((i % cols) as f32 * w, (i / cols) as f32 * h), vec2(w, h))).map(|r| (r, SETTLE));
         }
     }
 
     fn cascade(&mut self) {
         for (i, c) in self.charts.iter_mut().enumerate() {
-            c.place = Some(Rect::from_min_size(self.central.min + vec2(26.0, 26.0) * (i % 12) as f32, vec2(760.0, 420.0).min(self.central.size())));
+            c.place = Some(Rect::from_min_size(self.central.min + vec2(26.0, 26.0) * (i % 12) as f32, vec2(760.0, 420.0).min(self.central.size()))).map(|r| (r, SETTLE));
         }
     }
 
@@ -511,9 +521,13 @@ impl App {
                      count(if self.playing { self.rate as usize } else { 0 })))
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(left).font(mono(11.0)).color(t.fg));
-            if self.note.1 > Instant::now() { ui.label(RichText::new(&self.note.0).font(mono(11.0)).color(t.accent)); }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(RichText::new(right).font(mono(11.0)).color(t.dim)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(right).font(mono(11.0)).color(t.dim));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(left).font(mono(11.0)).color(t.fg));
+                    if self.note.1 > Instant::now() { ui.add(egui::Label::new(RichText::new(&self.note.0).font(mono(11.0)).color(t.accent)).truncate()); }
+                });
+            });
         });
     }
 
@@ -536,11 +550,12 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         // only the rows in view are worked out, however many markets there are
         egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row, self.feeds.len(), |ui, range| {
-            for i in range {
+            for row_at in range {
+                let i = self.order[row_at];
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row), Sense::click());
                 if resp.clicked() { self.picked = i }
                 if resp.double_clicked() { chosen = Some(i) }
-                let fill = if resp.hovered() || self.picked == i { t.grid } else if i % 2 == 1 { t.panel } else { t.bg };
+                let fill = if resp.hovered() || self.picked == i { t.grid } else if row_at % 2 == 1 { t.panel } else { t.bg };
                 ui.painter().rect_filled(r, 0.0, fill);
                 let f = &mut self.feeds[i];
                 let (px, chg) = (f.price(), f.day_change());
@@ -567,7 +582,8 @@ impl App {
         let label = w >= 90.0 && h >= 40.0;
         let want = ((w - 6.0) as usize).max(8);
         let mut lines = Vec::with_capacity(n);
-        for (i, f) in self.feeds.iter_mut().enumerate() {
+        for (i, k) in self.order.iter().enumerate() {
+            let f = &mut self.feeds[*k];
             let cell = Rect::from_min_size(all.min + vec2((i % cols) as f32 * w, (i / cols) as f32 * h), vec2(w, h));
             let y = &f.native.close[f.i.saturating_sub(want)..f.i];
             if y.len() > 1 {
@@ -591,7 +607,7 @@ impl App {
         for c in 1..cols { p.vline(all.left() + c as f32 * w, all.y_range(), Stroke::new(1.0, t.grid)); }
         for r in 1..n.div_ceil(cols) { p.hline(all.x_range(), all.top() + r as f32 * h, Stroke::new(1.0, t.grid)); }
         p.extend(lines);
-        let over = |q: Pos2| Some(((q.y - all.top()) / h) as usize * cols + ((q.x - all.left()) / w) as usize).filter(|k| *k < n);
+        let over = |q: Pos2| Some(((q.y - all.top()) / h) as usize * cols + ((q.x - all.left()) / w) as usize).and_then(|k| self.order.get(k).copied());
         if resp.double_clicked() && let Some(k) = resp.interact_pointer_pos().and_then(over) { self.show_chart(k, ui.ctx()) }
         else if let Some(k) = resp.hover_pos().and_then(over) { resp.on_hover_text_at_pointer(format!("{}  {}", self.feeds[k].name, commas(self.feeds[k].price(), digits_for(self.feeds[k].price())))); }
     }
@@ -607,7 +623,8 @@ impl App {
             let frame = egui::Frame::window(&ctx.global_style()).inner_margin(6.0);
             let mut w = egui::Window::new(RichText::new(title).size(11.5)).id(id).open(&mut open).frame(frame).constrain_to(area)
                 .min_size([260.0, 170.0]).default_size([760.0, 420.0]).resizable(true);
-            if let Some(r) = c.place.take() {
+            if let Some((r, frames)) = c.place.take() {
+                if frames > 1 { c.place = Some((r, frames - 1)) }
                 w = w.current_pos(r.min).fixed_size(r.size().max(vec2(200.0, 120.0)));
                 ctx.request_repaint();
             }

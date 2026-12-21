@@ -19,15 +19,17 @@ on:
           only build and keep the files on the run.
         required: false
         default: 'latest'
-  # Also build on a pull request that changes how the installer is built, so a
-  # fault is found here and not on a release page with no .exe attached to it.
-  # Only these paths, because a Windows build takes about 20 minutes.
+  # Also build and test on a pull request that changes the program or how it is
+  # packed, so a fault is found here and not on a release page with no .exe.
   pull_request:
     paths:
-      - 'MarketReplay.spec'
+      - 'src/**'
+      - 'tests/**'
+      - 'strategies/**'
       - 'installer/**'
+      - 'build.rs'
+      - 'Cargo.*'
       - '.github/workflows/release.yml'
-      - 'requirements.txt'
 
 permissions:
   contents: write          # needed to attach the installer to the release
@@ -60,10 +62,18 @@ jobs:
           git log --oneline -1
           git rev-parse --show-toplevel
 
+      # Only for the tests: strategies are .py files.  The installed program
+      # carries a Python of its own, put together below.
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-          cache: pip
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('Cargo.lock') }}
 
       - name: Work out the version
         id: ver
@@ -106,7 +116,7 @@ jobs:
             # makes.
             $v = $tag -replace '^[vV]\.?', ''
           } else {
-            $v = (Select-String -Path app.py -Pattern '^__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+            $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           }
           if ($v -notmatch '^\d+(\.\d+)*([-+].+)?$') {
             Write-Error "version '$v' does not look like a version number"
@@ -115,31 +125,65 @@ jobs:
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "building version $v"
 
-      - name: Install dependencies
+      - name: Test
+        shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install numpy pandas
+          $env:PYTHONHOME = $env:pythonLocation
+          $env:SHOTS = New-Item -ItemType Directory shots
+          cargo test --release --locked
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
-      - name: Build the program
-        run: pyinstaller --noconfirm MarketReplay.spec
+      - name: Keep the pictures the window test took
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: window-pictures
+          path: shots
+          retention-days: 14
+
+      # The program, a Python with numpy and pandas for the strategies, and the
+      # example strategy.  python3xx._pth is what tells a Python inside another
+      # program where its library is, so nothing on the machine is looked at.
+      - name: Put the program together
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $d = New-Item -ItemType Directory -Force dist\MarketReplay
+          Invoke-WebRequest https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip -OutFile python.zip
+          Expand-Archive python.zip $d
+          Remove-Item $d\python.exe, $d\pythonw.exe
+          Set-Content $d\python312._pth "python312.zip`n.`nLib\site-packages"
+          pip install --target $d\Lib\site-packages --only-binary :all: numpy pandas
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Get-ChildItem $d\Lib -Recurse -Directory -Include tests, __pycache__ | Remove-Item -Recurse -Force
+          Copy-Item target\release\MarketReplay.exe, target\release\backtest.exe $d
+          Copy-Item strategies $d -Recurse
 
       - name: Check that the build starts
         shell: pwsh
         run: |
-          # A missing DLL or a wrongly excluded module only shows up at run
-          # time, so start the real exe and give it long enough to fail.
-          python make_samples.py
-          $exe = 'dist\MarketReplay\MarketReplay.exe'
-          if (-not (Test-Path $exe)) { Write-Error "no $exe"; exit 1 }
-          $args = (Get-ChildItem sample_data | ForEach-Object { $_.FullName })
-          $p = Start-Process -FilePath $exe -ArgumentList $args -PassThru
-          Start-Sleep -Seconds 30
+          # A missing DLL only shows up at run time, and the runner has a Python
+          # the user's machine does not: take it out of reach first.
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          Remove-Item env:PYTHONHOME, env:pythonLocation -ErrorAction SilentlyContinue
+          $rows = 0..999 | ForEach-Object {
+            $p = 100 + 10 * [Math]::Sin($_ / 30)
+            '{0},{1:F2},{2:F2},{3:F2},{4:F2},{5}' -f (1700000100 + 300 * $_), $p, ($p + 1), ($p - 1), ($p + 0.5), 10
+          }
+          @('time,open,high,low,close,volume') + $rows | Set-Content sample.csv
+          & dist\MarketReplay\backtest.exe dist\MarketReplay\strategies\sma_cross.py sample.csv
+          if ($LASTEXITCODE -ne 0) { Write-Error 'the tester did not run'; exit 1 }
+          $p = Start-Process -FilePath dist\MarketReplay\MarketReplay.exe -ArgumentList sample.csv -PassThru
+          Start-Sleep -Seconds 15
           if ($p.HasExited) {
             Write-Error "the program stopped on its own, exit code $($p.ExitCode)"
             exit 1
           }
           Stop-Process -Id $p.Id -Force
-          Write-Host 'the build starts and stays up with every sample format'
+          Write-Host 'the build starts and stays up'
 
       - name: Find Inno Setup
         shell: pwsh
